@@ -103,9 +103,6 @@ class FakeRecorder:
     def is_recording(self) -> bool:
         return self._recording
 
-    def is_silent(self) -> bool:
-        return False
-
     def current_level(self) -> float:
         return 0.5
 

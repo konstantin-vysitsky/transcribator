@@ -108,6 +108,27 @@ MARGIN_S = 0.5
 # выделяется из шума комнаты, уже может быть тихим голосом.
 MIN_SPEECH_PERCENT = 0.3
 
+# Каким процентилем окон оценивается фон самой записи, когда тишина с
+# микрофона не передана. Нижние окна — это паузы: слова и щелчки в них не
+# попадают.
+TRIM_FLOOR_PERCENT = 15.0
+
+# Во сколько раз речь должна подняться над фоном. У тихого микрофона фон
+# почти нулевой, и порог упирается в MIN_SPEECH_PERCENT; у шумного — идёт
+# за шумом комнаты.
+TRIM_RISE = 2.0
+
+# Сколько громких окон подряд нужно, чтобы место считалось речью, а не
+# щелчком. Окно пробы — 50 мс, значит от 0.15 с: короткий щелчок от
+# включения передачи в это не укладывается.
+TRIM_MIN_RUN = 3
+
+# Сколько можно срезать с одного края записи за один вызов. Порог обрезки
+# может ошибиться — тихая речь, щелчок, громкий фон, — и тогда от длинной
+# диктовки оставалось одно слово. Этот предел страхует: даже неудачный
+# порог не унесёт больше двух секунд с края, а всего — четырёх.
+TRIM_MAX_EDGE_S = 2.0
+
 # Устройства, на которых поток уже не открылся. Windows помнит вынутый
 # микрофон и показывает его в списке, но запись с него невозможна, и без
 # этой памяти каждый старт записи заново тратил бы время на отказ.
@@ -596,6 +617,28 @@ def patch_dropouts(audio: np.ndarray) -> np.ndarray:
     return result
 
 
+def _runs_at_least(flags: np.ndarray, count: int) -> np.ndarray:
+    """Оставить только куски, где признак держится не меньше `count` окон.
+
+    Нужно против одиночного выброса: щелчок от включения передачи громкий,
+    но короткий, и громким оказывается одно-два окна подряд. Речь тянется
+    дольше, поэтому короткие куски выбрасываются целиком.
+    """
+    flags = np.asarray(flags, dtype=bool)
+    if count <= 1 or not len(flags):
+        return flags
+    padded = np.concatenate(([False], flags, [False]))
+    edges = np.flatnonzero(padded[1:] != padded[:-1])
+    if not len(edges):
+        return np.zeros_like(flags)
+    starts, stops = edges[0::2], edges[1::2]
+    keep = (stops - starts) >= count
+    result = np.zeros_like(flags)
+    for start, stop in zip(starts[keep], stops[keep]):
+        result[int(start):int(stop)] = True
+    return result
+
+
 def trim_silence(audio: np.ndarray, noise: np.ndarray | None = None) -> np.ndarray:
     """Обрезать тихие края записи, не трогая середину.
 
@@ -604,6 +647,15 @@ def trim_silence(audio: np.ndarray, noise: np.ndarray | None = None) -> np.ndarr
     «раз два три» тишина вокруг занимает почти всю запись. Внутри записи
     не выбрасывается ничего: пауза между словами — тоже речь.
 
+    Порог берётся от настоящего фона, а не от полной шкалы. Раньше громким
+    считалось всё выше COLD_PERCENT = 25 % шкалы, а у микрофона fifine
+    тихая речь идёт на 2–4 %. Тогда громким оказывался один щелчок: первое
+    и последнее громкое место совпадали с ним, и от 23 секунд диктовки
+    оставалось полсекунды до щелчка и полсекунды после. Теперь фон — это
+    медиана окон тишины с микрофона, а без неё нижний процентиль окон самой
+    записи; речь поднимается над ним в TRIM_RISE раза. Тихая речь 2–4 % при
+    фоне ниже 1 % так и считается речью.
+
     Режутся только края, и только если они тихие. Запись без единого
     громкого места возвращается целой: тишина этой функцией не лечится,
     а отнять у человека сказанное хуже, чем оставить всё как есть.
@@ -611,16 +663,28 @@ def trim_silence(audio: np.ndarray, noise: np.ndarray | None = None) -> np.ndarr
     if len(audio) == 0:
         return audio
     window = max(4, int(SAMPLE_RATE * PROBE_WINDOW_S))
-    loud_starts = [
-        start
-        for start in range(0, len(audio) - window + 1, window)
-        if _loud(audio[start:start + window], noise)
-    ]
-    if not loud_starts:
+    levels = _window_levels(audio)
+    if not len(levels):
         return audio
+    floor = _floor_percent(noise)
+    if floor is None:
+        # Фон самой записи. Нижние окна — паузы между словами: в них нет
+        # ни речи, ни случайного щелчка.
+        floor = float(np.percentile(levels, TRIM_FLOOR_PERCENT))
+    rise = max(MIN_SPEECH_PERCENT, floor * TRIM_RISE)
+    speech = _runs_at_least(levels > rise, TRIM_MIN_RUN)
+    if not speech.any():
+        return audio
+    loud = np.flatnonzero(speech)
     margin = int(MARGIN_S * SAMPLE_RATE)
-    begin = max(0, loud_starts[0] - margin)
-    finish = min(len(audio), loud_starts[-1] + window + margin)
+    begin = max(0, int(loud[0]) * window - margin)
+    finish = min(len(audio), (int(loud[-1]) + 1) * window + margin)
+    # Страховка от неудачного порога: с каждого края не больше предела.
+    # При верном пороге сюда не попадаем, а при ошибке от диктовки
+    # остаётся почти всё, а не одно слово.
+    cap = int(TRIM_MAX_EDGE_S * SAMPLE_RATE)
+    begin = min(begin, cap)
+    finish = max(finish, len(audio) - cap)
     return audio[begin:finish]
 
 
@@ -739,17 +803,6 @@ class Recorder:
                 self.on_level(max(0.0, min(1.0, (level - 300.0) / 8700.0)))
             except Exception:
                 self.on_level = None
-
-    def is_silent(self) -> bool:
-        """Вход не отдаёт ни одного отсчёта: записи нечего распознавать.
-
-        Так бывает, когда микрофон выдернули, Windows сменила устройство
-        по умолчанию или fifine замолчал до переподключения. Внешне это
-        «распознавание прошло, а текста нет»; по громкости причина видна
-        до того, как открыт большой журнал.
-        """
-        with self._data_lock:
-            return not any(bool(np.any(part)) for part in self._chunks)
 
     def current_level(self) -> float:
         """Последняя измеренная громкость входа, 0 — тишина, 1 — громко.
