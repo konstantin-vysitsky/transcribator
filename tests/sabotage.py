@@ -128,6 +128,20 @@ CASES = [
         "        self._long_ready = False",
         "test_status_panel.py",
     ),
+    (
+        "Esc открывает окно при спрятанной панели",
+        "dictation/status_panel.py",
+        "        if not self._window_shown:\n            return\n        self._open_prompt()",
+        "        self._open_prompt()",
+        "test_status_panel.py",
+    ),
+    (
+        "отмена на ходу не пишется в журнал",
+        "dictation/main.py",
+        "        log(\"обработка через ИИ отменена на ходу: вставляю распознанный текст\")",
+        "        pass",
+        "test_status_panel.py",
+    ),
 ]
 
 

@@ -225,14 +225,100 @@ def test_panel_during_transcribing() -> None:
             clicks[begin:],
         )
         # Отпускание, которое потерялось: второе нажатие и отпускание не
-        # должны открыть окно, а Esc открывает его в любом случае.
+        # должны открыть окно повторно.
         event = _Event(panel._hit_ai)
         panel._on_mouse_down(event)
         panel._on_release(event)
         check("после долгого окно не открывается повторно", opened == [True], opened)
+        # Esc открывает окно, только пока панель на экране. Панель спрятана
+        # (простой) — клавиша не должна открывать ничего невидимого.
         opened.clear()
+        panel.update("idle")
+        time.sleep(0.5)
+        check("в простое панель спрятана", not panel._window_shown)
         panel._on_escape(None)
-        check("Esc открывает окно промпта", opened == [True], opened)
+        check("спрятанная панель: Esc окно не открывает", opened == [], opened)
+        panel.update("recording")
+        time.sleep(0.5)
+        check("панель снова на экране", panel._window_shown)
+        panel._on_escape(None)
+        check("видимая панель: Esc открывает окно промпта", opened == [True], opened)
+        panel.update("transcribing", "12 сек · ~8 сек осталось", 0.42)
+        time.sleep(0.4)
+
+        # Обработка отменена на ходу (выключили ИИ посреди очереди абзацев):
+        # строка об этом обязана дойти до журнала, а не только до консоли.
+        import io as _io  # noqa: PLC0415
+        import sys as _sys  # noqa: PLC0415
+        import tempfile as _tempfile  # noqa: PLC0415
+
+        import dictation.main as _main  # noqa: PLC0415
+        from dictation import ai as _ai  # noqa: PLC0415
+        from dictation import config as _config  # noqa: PLC0415
+
+        tmp = _tempfile.TemporaryDirectory()
+        original_path = _config.CONFIG_PATH
+        original_local = _config.LOCAL_CONFIG_PATH
+
+        class _Tee(_io.TextIOBase):
+            def __init__(self) -> None:
+                self.parts: list[str] = []
+
+            def write(self, text: str) -> int:
+                self.parts.append(text)
+                return len(text)
+
+        def run_finish(outcome: str, enabled: bool) -> tuple:
+            original_process = _ai.process_text
+            _ai.process_text = lambda *_a, **_k: ("Текст.", outcome)
+            tee = _Tee()
+            saved = _sys.stdout
+            _sys.stdout = tee
+            try:
+                return _main.finish_ai(
+                    text="Текст.",
+                    raw_text="Текст.",
+                    project_root=Path(tmp.name),
+                    ai_enabled=lambda: enabled,
+                    should_stop=lambda: False,
+                    log=lambda message: _main.log_line(Path(tmp.name), message),
+                )
+            finally:
+                _ai.process_text = original_process
+                _sys.stdout = saved
+
+        try:
+            _config.CONFIG_PATH = Path(tmp.name) / "config.json"
+            _config.LOCAL_CONFIG_PATH = Path(tmp.name) / "config.local.json"
+            _config.CONFIG_PATH.write_text("{}", encoding="utf-8")
+            journal = Path(tmp.name) / "dictation.log"
+
+            result = run_finish(_ai.CANCELLED, True)
+            written = journal.read_text(encoding="utf-8") if journal.exists() else ""
+            print(f"       журнал отмены: {written.strip()[:120]!r}")
+            check("отмена на ходу: вставлен распознанный текст", result[0] == "Текст.", result)
+            check("отмена на ходу: ошибки нет", result[1] is None, result)
+            check("отмена на ходу: не считается обработанным", result[2] is False, result)
+            check(
+                "отмена на ходу: строка в журнале",
+                "отменена на ходу" in written,
+                written[:200],
+            )
+
+            journal.unlink()
+            result = run_finish("переписано", False)
+            written = journal.read_text(encoding="utf-8") if journal.exists() else ""
+            print(f"       журнал выключения: {written.strip()[:120]!r}")
+            check("выключили во время запроса: распознанный текст", result[0] == "Текст.", result)
+            check(
+                "выключили во время запроса: строка в журнале",
+                "выключена во время запроса" in written,
+                written[:200],
+            )
+        finally:
+            _config.CONFIG_PATH = original_path
+            _config.LOCAL_CONFIG_PATH = original_local
+            tmp.cleanup()
 
         # Снимок: на нём видно, что подписи нет, «Готово» нет, полоса ИИ есть.
         picture = _window_image(window, root)

@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -93,6 +94,63 @@ def log_line(project_root: Path, message: str) -> None:
                     handle.write(f"{' ' * 21}{extra}\n")
     except Exception:  # noqa: BLE001 — журнал не должен ронять диктовку
         pass
+
+
+def finish_ai(
+    *,
+    text: str,
+    raw_text: str,
+    project_root: Path,
+    ai_enabled: Callable[[], bool],
+    should_stop: Callable[[], bool],
+    log: Callable[[str], None],
+    tray_app: object | None = None,
+) -> tuple[str, str | None, bool]:
+    """Обработать распознанный текст через ИИ и решить, что вставлять.
+
+    Возвращает (текст для вставки, ошибка, был ли текст обработан). Три
+    исхода, которыми жил человек:
+
+    - обработка отменена на ходу (`ai.CANCELLED`): очередь абзацев не
+      дошла до конца, вставляем распознанное — и об этом строка в журнале;
+    - ответ пришёл, а обработку выключили, пока ждали: тоже распознанное;
+    - обработка не удалась: вставляем распознанное и говорим причину.
+
+    Отдельная функция, чтобы это можно было проверить без микрофона,
+    панели и настоящего запроса: подменяется только `ai.process_text`.
+    """
+    use_ai = ai_enabled()
+    cfg = config.load_config()
+    try:
+        result, error = ai.process_text(
+            text,
+            prompt=load_prompt(project_root),
+            api_key=str(cfg.get("ai_api_key", "")),
+            base_url=str(cfg.get("ai_base_url", ai.DEFAULT_BASE_URL)),
+            model=str(cfg.get("ai_model", ai.DEFAULT_MODEL)),
+            timeout_s=float(cfg.get("ai_timeout_s", ai.DEFAULT_TIMEOUT_S)),
+            should_stop=should_stop,
+        )
+    except Exception as exc:  # noqa: BLE001 — диктовка не должна теряться
+        result, error = text, f"ошибка обработки: {exc.__class__.__name__}"
+    if tray_app is not None:
+        finish_stage = getattr(tray_app, "finish_ai_stage", None)
+        if finish_stage is not None:
+            finish_stage(recovered=error is None)
+    if error == ai.CANCELLED:
+        log("обработка через ИИ отменена на ходу: вставляю распознанный текст")
+        print("Обработку отменили: вставляю распознанное")
+        return raw_text, None, False
+    if not ai_enabled():
+        log("обработка через ИИ выключена во время запроса: вставляю распознанный текст")
+        print("Обработку выключили во время запроса: вставляю распознанное")
+        return raw_text, None, False
+    if error is not None:
+        print(f"Обработка через ИИ не удалась ({error}), вставляю как есть")
+        log(f"обработка через ИИ не удалась: {error}")
+        return result, error, use_ai
+    print("Текст обработан через ИИ")
+    return result, None, use_ai
 
 
 def _short(text: str, limit: int = 120) -> str:
@@ -521,10 +579,19 @@ def main() -> None:
                 log_line(project_root, f"обработка через ИИ не удалась: {ai_error}")
             if stream_cancel.is_set():
                 return
-            if ai_error == ai.CANCELLED or not _ai_decision():
-                # Выключили посреди запроса: вставляем распознанное, ответ
-                # модели больше не нужен. Ждать ничего не приходится — он уже
-                # пришёл или вовсе не придёт.
+            if ai_error == ai.CANCELLED:
+                # Выключили обработку или нажали крестик посреди очереди
+                # абзацев: остаток в модель не уходил, вставляем распознанное.
+                log_line(
+                    project_root,
+                    "обработка через ИИ отменена на ходу: вставляю распознанный текст",
+                )
+                text = raw_text
+                ai_error = None
+                use_ai = False
+            elif not _ai_decision():
+                # Ответ пришёл, а обработку выключили, пока ждали: берём
+                # распознанное, ответ модели больше не нужен.
                 log_line(
                     project_root,
                     "обработка через ИИ выключена во время запроса: вставляю распознанный текст",
@@ -869,52 +936,17 @@ def main() -> None:
                     # началась вторая ступень: без неё две полосы не отличить.
                     tray_app.mark_transcribed()
                     tray_app.set_activity("processing", "жду ответа модели…")
-                text, ai_error = ai.process_text(
-                    text,
-                    prompt=load_prompt(project_root),
-                    api_key=str(cfg.get("ai_api_key", "")),
-                    base_url=str(cfg.get("ai_base_url", ai.DEFAULT_BASE_URL)),
-                    model=str(cfg.get("ai_model", ai.DEFAULT_MODEL)),
-                    timeout_s=float(cfg.get("ai_timeout_s", ai.DEFAULT_TIMEOUT_S)),
+                text, ai_error, use_ai = finish_ai(
+                    text=text,
+                    raw_text=raw_text,
+                    project_root=project_root,
+                    ai_enabled=_ai_decision,
                     should_stop=lambda: _ai_stopped(transcribe_cancel),
+                    log=lambda message: log_line(project_root, message),
+                    tray_app=tray_app,
                 )
-                if tray_app is not None:
-                    tray_app.finish_ai_stage(recovered=ai_error is None)
                 if transcribe_cancel.is_set():
                     return
-                if ai_error == ai.CANCELLED or not _ai_decision():
-                    # Пока ждали ответ, обработку выключили на панели или в
-                    # меню. Ждать нечего: вставляем то, что распознали, а
-                    # сбой запроса человека уже не касается — он отменил
-                    # обработку сам.
-                    log_line(
-                        project_root,
-                        "обработка через ИИ выключена во время запроса: "
-                        "вставляю распознанный текст",
-                    )
-                    print("Обработку выключили во время запроса: вставляю распознанное")
-                    text = raw_text
-                    ai_error = None
-                elif ai_error == ai.CANCELLED:
-                    # Пока шла очередь абзацев, обработку выключили или
-                    # нажали крестик: остаток очереди не уходит, вставляем
-                    # распознанное.
-                    log_line(
-                        project_root,
-                        "обработка через ИИ отменена на ходу: вставляю распознанный текст",
-                    )
-                    print("Обработку отменили: вставляю распознанное")
-                    text = raw_text
-                    ai_error = None
-                elif ai_error is not None:
-                    # Обработка не удалась — вставляем то, что распознали.
-                    # Потерять диктовку из-за чужого сбоя нельзя.
-                    print(f"Обработка через ИИ не удалась ({ai_error}), вставляю как есть")
-                    # В журнал, а не только в консоль: приложение работает без
-                    # окна, и без записи причину сбоя потом не восстановить.
-                    log_line(project_root, f"обработка через ИИ не удалась: {ai_error}")
-                else:
-                    print("Текст обработан через ИИ")
 
             auto_enter = cfg.get("paste_auto_enter", False)
             if tray_app is not None and tray_app.should_skip_auto_enter():

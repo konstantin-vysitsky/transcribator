@@ -1906,9 +1906,16 @@ class _TkStatusPanel:
         self._on_toggle_ai()
 
     def _on_escape(self, _event: tk.Event) -> None:
-        """Esc: открыть окно промпта, когда отпускание мыши потерялось."""
+        """Esc: открыть окно промпта, когда отпускание мыши потерялось.
+
+        Только когда панель на экране: во время записи, распознавания или
+        обработки. Панель спрятана — клавиша не делает ничего: человек её
+        не видит, и окно промпта из ниоткуда было бы сюрпризом.
+        """
         self._press = None
         self._long_ready = False
+        if not self._window_shown:
+            return
         self._open_prompt()
 
     def _open_prompt(self) -> None:
