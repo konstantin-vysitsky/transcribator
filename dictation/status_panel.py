@@ -271,6 +271,11 @@ _FONT_SMALL = ("C:/Windows/Fonts/segoeuisb.ttf", "C:/Windows/Fonts/segoeui.ttf")
 _FONT_ICONS = ("C:/Windows/Fonts/SegoeIcons.ttf", "C:/Windows/Fonts/seguisym.ttf")
 
 _SHEEN_MS = 1600  # сколько свет идёт от начала полосы до конца
+# Долгое нажатие на ползунок «Обработка ИИ» открывает окно промпта. Время
+# взято с запасом: обычное нажатие длится меньше десятых долей секунды.
+_LONG_PRESS_S = 0.9
+# Признак зажатой левой кнопки мыши в поле `state` события Tk.
+_B1_MASK = 0x0100
 
 
 def _seconds_note(seconds: float) -> str:
@@ -399,6 +404,20 @@ class _SwitchState:
         self.hover = False
 
 
+def _button_released(event: tk.Event) -> bool:
+    """Отпущена ли кнопка мыши в этом событии.
+
+    У `<B1-Motion>` тоже бывает поле `state` с зажатой кнопкой; отпуск
+    узнаётся по её отсутствию, а если состояния в событии нет (его шлют
+    проверки) — считаем, что кнопку отпустили.
+    """
+    state = getattr(event, "state", 0)
+    try:
+        return not (int(state) & _B1_MASK)
+    except (TypeError, ValueError):
+        return True
+
+
 def _is_panel_background(widget: tk.Misc, panel: "StatusPanel") -> bool:
     """Можно ли тащить панель, схватившись за этот виджет.
 
@@ -409,11 +428,12 @@ def _is_panel_background(widget: tk.Misc, panel: "StatusPanel") -> bool:
     """
     if sys.platform != "win32":
         return False
+    # Ползунка «Автоотправка» на панели больше нет: он остался только в
+    # коде (см. `_auto_enter_btn`), и в списке его не ищем.
     for button in (
-        panel._auto_enter_btn,
-        panel._stop_btn,
-        panel._abort_btn,
-        panel._ai_btn,
+        getattr(panel, "_stop_btn", None),
+        getattr(panel, "_abort_btn", None),
+        getattr(panel, "_ai_btn", None),
     ):
         if button is None:
             continue
@@ -698,6 +718,7 @@ class _TkStatusPanel:
         on_toggle_ai: Callable[[bool], None] | None = None,
         ai_enabled: bool = False,
         ai_ready: bool = True,
+        on_edit_prompt: Callable[[], None] | None = None,
         *,
         style: str | None = None,
         theme: str | None = None,
@@ -718,6 +739,9 @@ class _TkStatusPanel:
         # Границы нажатий в точках экрана: по ним определяем, куда пришёл клик.
         self._hit_stop: tuple[int, int, int, int] | None = None
         self._hit_abort: tuple[int, int, int, int] | None = None
+        # Ползунка «Автоотправка» на панели больше нет: человек им не
+        # пользуется, и он убран с глаз. Настройка осталась в `config.json`
+        # (`paste_auto_enter`), а «здесь и сейчас» её снимает крестик.
         self._hit_auto: tuple[int, int, int, int] | None = None
         self._hit_ai: tuple[int, int, int, int] | None = None
 
@@ -725,6 +749,17 @@ class _TkStatusPanel:
         self._abort_btn = _ButtonState("", "", "", "", icon=True)
         self._auto_enter_btn = _SwitchState("Автоотправка", False)
         self._ai_btn = _SwitchState("Обработка ИИ", True)
+        # Нижняя полоса панели на время распознавания: снизу остаётся один
+        # ползунок «Обработка ИИ», на всю ширину — половина выглядела бы
+        # обрезанной.
+        self._bottom_ai_only = False
+        # Открыть окно промпта. Пункт «Промпт обработки…» убран из меню
+        # первого уровня; вход — долгое нажатие на ползунок «Обработка ИИ»
+        # (см. `_on_mouse_down`).
+        self._on_edit_prompt = on_edit_prompt
+        # Нажатие на ползунок ИИ, ещё не отпущенное: станет долгим — откроет
+        # окно промпта.
+        self._long_press: dict[str, float] | None = None
 
         # `_ai_ready` — настроена ли обработка. Включённый ползунок при пустом
         # ключе выглядит как рабочий, а текст вставляется необработанным:
@@ -976,7 +1011,12 @@ class _TkStatusPanel:
     # --- рисование ----------------------------------------------------------
 
     def _layout(self) -> dict[str, int]:
-        """Высоты строк панели в точках экрана. От режима зависит только низ."""
+        """Высоты строк панели в точках экрана.
+
+        Нижняя полоса с ползунками есть и при записи, и на ходу работы:
+        там остаётся «Обработка ИИ», которым человек решает на ходу, идёт
+        ли текст через модель. «Автоотправки» на панели нет.
+        """
         pad_x = self._spec(_PANEL_PAD_X)
         pad_y = self._spec(_PANEL_PAD_Y)
         content_w = self._spec(_CONTENT_W)
@@ -990,7 +1030,30 @@ class _TkStatusPanel:
             "status_top": pad_y,
             "body_top": y,
         }
-        if self._state == "recording":
+        if self._state in ("transcribing", "processing"):
+            # Ход работы виден полосами, а снизу — переключатель ИИ. Черты
+            # под ним нет: она нужна только когда под ней ничего нет.
+            clear = self._spec(_STAGE_CLEAR)
+            bar_h = self._spec(_BAR_H)
+            gap = self._spec(2)
+            out["stage1_top"] = y + clear
+            out["stage2_top"] = out["stage1_top"] + bar_h + gap
+            out["bar_h"] = bar_h
+            out["progress_top"] = out["stage1_top"]
+            out["progress_h"] = bar_h
+            lowest = out["stage2_top"] if self._show_stage2() else out["stage1_top"]
+            out["detail_top"] = lowest + bar_h + self._spec(10)
+            out["detail_h"] = self._spec(16) if self._detail else 0
+            body_bottom = out["detail_top"] + out["detail_h"]
+            divider_y = body_bottom + self._spec(_DIVIDER_GAP_TOP)
+            out["divider_y"] = divider_y
+            out["switch_top"] = divider_y + self._spec(_DIVIDER_GAP_BOTTOM)
+            out["switch_h"] = self._spec(_SWITCH_H)
+            bottom = out["switch_top"] + out["switch_h"]
+            out["live_top"] = bottom
+            out["live_lines"] = 0
+            out["bottom"] = bottom + pad_y
+        elif self._state == "recording":
             divider_y = y + self._spec(_DIVIDER_GAP_TOP + _DIVIDER_GAP_BOTTOM)
             out["divider_y"] = divider_y
             out["switch_top"] = divider_y + self._spec(_DIVIDER_GAP_BOTTOM)
@@ -1116,10 +1179,11 @@ class _TkStatusPanel:
             self._accent_bar(d, (0, mid, bar_w, bottom), str(pal["accent_right"]),
                              top_round=False, bottom_round=False)
 
-        # Разделитель между строкой состояния и ползунками. Он нужен, только
-        # когда под ним что-то есть: ползунки в записи. В остальных состояниях
-        # под чертой пусто, и линия висела бы без пары.
-        if self._state == "recording":
+        # Разделитель между строками и ползунками. Он нужен, только когда
+        # под ним что-то есть: ползунок «Обработка ИИ» — и в записи, и на
+        # ходу распознавания. В остальных состояниях под чертой пусто, и
+        # линия висела бы без пары.
+        if self._state in ("recording", "transcribing", "processing"):
             divider = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
             dd = ImageDraw.Draw(divider)
             dy = lay["divider_y"]
@@ -1141,8 +1205,11 @@ class _TkStatusPanel:
             cx = px + slot + self._spec(4)
         title = {
             "recording": "Запись — говорите",
-            "transcribing": "Распознаю…",
-            "processing": "Обрабатываю через ИИ…",
+            # Пока идёт распознавание, подписи нет: ход и так виден
+            # полосами, а «Распознаю…» человеку мешало (см. историю панели).
+            "transcribing": "",
+            # Обработку сам ползунок внизу и показывает — вторая полоса.
+            "processing": "",
         }.get(self._state, "")
         self._text(d, cx * s, cy * s, title, fonts.title, str(pal["title"]), "lm")
 
@@ -1165,25 +1232,44 @@ class _TkStatusPanel:
             self._text(d, (dx + self._spec(_DONE_W) // 2) * s, cy * s, "Готово",
                        fonts.body, fg, "mm")
         else:
+            # Пока идёт распознавание и обработка, «Готово» нет: закончить
+            # нечего, остаётся крестик — им работу отменяют.
             self._hit_stop = None
 
-        if self._state == "recording":
-            # Ползунки: два в ряд, ровно половина ширины.
+        if self._state in ("recording", "transcribing", "processing"):
+            # Ползунки внизу. На записи их два в ряд ровно по половине; на
+            # ходу работы остаётся один «Обработка ИИ» на всю ширину — им
+            # человек решает на лету, идёт ли текст через модель.
             top = lay["switch_top"]
             sh = lay["switch_h"]
             half = (lay["content_w"] - self._spec(_GAP)) // 2
-            self._hit_auto = (px, top, px + half, top + sh)
-            self._hit_ai = (px + half + self._spec(_GAP), top, px + 2 * half + self._spec(_GAP), top + sh)
-            self._switch(d, self._hit_auto, self._auto_enter_btn, top, sh)
+            self._hit_auto = None
+            if self._state == "recording":
+                self._hit_ai = (px + half + self._spec(_GAP), top,
+                                px + 2 * half + self._spec(_GAP), top + sh)
+                self._bottom_ai_only = False
+            else:
+                self._hit_ai = (px, top, px + lay["content_w"], top + sh)
+                self._bottom_ai_only = True
             self._switch(d, self._hit_ai, self._ai_btn, top, sh)
         else:
+            # Запись: ползунков нет, есть доли хода прошлой диктовки.
             self._hit_auto = None
             self._hit_ai = None
+            self._bottom_ai_only = False
             self._draw_progress(d, lay)
-            if self._detail:
-                self._text(d, px * s, lay["detail_top"] * s, self._detail, fonts.small,
-                           mix(str(pal["title"]), bg, 0.45), "la",
-                           max_width=(lay["content_w"] - self._spec(4)) * s)
+        if self._state in ("transcribing", "processing") and self._detail:
+            self._text(d, px * s, lay["detail_top"] * s, self._detail, fonts.small,
+                       mix(str(pal["title"]), bg, 0.45), "la",
+                       max_width=(lay["content_w"] - self._spec(4)) * s)
+
+        # Метка предупреждения о ключе. Надпись «ИИ не настроен» уже стоит
+        # на самом ползунке; золотая кромка говорит о ней, не занимая строку.
+        if not self._ai_ready and self._hit_ai is not None:
+            box = self._hit_ai
+            _rounded(d, (box[0] * s, box[1] * s, box[2] * s, box[3] * s),
+                     (lay["switch_h"] * s) // 2,
+                     outline=str(pal.get("accent_left", "#d6a84a")), width=max(1, s))
 
         small = img.resize((w, h), Image.LANCZOS)
         self._image = small
@@ -1747,6 +1833,20 @@ class _TkStatusPanel:
             self._on_drag_press(event)
             return
         now = time.monotonic()
+        # Долгое нажатие на ползунок «Обработка ИИ». Решение принимается
+        # здесь, на новом нажатии: стекло Tk не всегда отдаёт отпускание —
+        # человек нажимает второй раз, и окно промпта открывается. Нет
+        # второго нажатия — отпускание узнаёт `_on_release`.
+        pending = self._long_press
+        self._long_press = None
+        if pending is not None:
+            if time.monotonic() >= pending["until"] and self._on_edit_prompt is not None:
+                try:
+                    self._on_edit_prompt()
+                except Exception as error:  # noqa: BLE001 — окно не должно ронять панель
+                    _ui_line(f"окно промпта не открылось: {type(error).__name__}: {error}")
+                # Нажатие ушло на окно, а не на ползунок: ничего не переключаем.
+                return
         if hit == "stop":
             self._pressed_stop_until = now + 0.14
             self._request_render()
@@ -1758,10 +1858,33 @@ class _TkStatusPanel:
         elif hit == "auto":
             self._on_toggle_auto_enter()
         elif hit == "ai":
+            # Обычное нажатие — переключить обработку. Долгое (держать
+            # палец и не отпускать) — окно промпта: пункт «Промпт
+            # обработки…» убран из меню трея, а окно должно остаться
+            # доступным.
+            self._long_press = {"until": now + _LONG_PRESS_S}
             self._on_toggle_ai()
 
-    def _on_mouse_up(self, event: tk.Event) -> None:
+    def _on_release(self, event: tk.Event) -> None:
+        """Отпускание кнопки мыши: конец перетаскивания и долгого нажатия."""
         self._on_drag_release(event)
+        pending = self._long_press
+        # Только настоящий отпуск кнопки: движение с зажатой кнопкой тоже
+        # приходит зажатым и долгое нажатие не засчитывает.
+        if not _button_released(event):
+            return
+        self._long_press = None
+        if pending is None or self._on_edit_prompt is None:
+            return
+        if time.monotonic() < pending["until"]:
+            return
+        try:
+            self._on_edit_prompt()
+        except Exception as error:  # noqa: BLE001 — окно не должно ронять панель
+            _ui_line(f"окно промпта не открылось: {type(error).__name__}: {error}")
+
+    def _on_mouse_up(self, event: tk.Event) -> None:
+        self._on_release(event)
 
     def _on_motion(self, event: tk.Event) -> None:
         if getattr(event, "widget", None) is not self._label:

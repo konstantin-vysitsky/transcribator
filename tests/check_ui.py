@@ -162,7 +162,7 @@ def test_status_panel() -> None:
     check("панель на встроенной графике", type(panel).__name__ == "_TkStatusPanel", type(panel).__name__)
     check("кнопка ИИ создана", panel._ai_btn is not None)
     check("кнопки промпта на панели нет", not hasattr(panel, "_prompt_btn"))
-    check("кнопка автоотправки на месте", panel._auto_enter_btn is not None)
+    check("ползунка автоотправки на панели нет", panel._hit_auto is None)
     check("кнопка Готово на месте", panel._stop_btn is not None)
     check("кнопка отмены на месте", panel._abort_btn is not None)
 
@@ -218,12 +218,10 @@ def test_status_panel() -> None:
     run_on_ui(lambda: press(panel, "abort", canvas))
     check("крестик доходит до Python", clicks == ["done", "abort"], repr(clicks))
     check("крестик помечает «без автоотправки»", panel.skip_auto_enter())
-    run_on_ui(panel._on_toggle_auto_enter)
-    check("переключатель автоотправки снимает отметку", not panel.skip_auto_enter())
-    run_on_ui(panel._on_toggle_auto_enter)
-    check("переключатель автоотправки ставит отметку", panel.skip_auto_enter())
-    run_on_ui(panel._on_toggle_auto_enter)
-    check("переключатель автоотправки снова снимает отметку", not panel.skip_auto_enter())
+    # Ползунка «Автоотправка» на панели больше нет: им человек не
+    # пользуется, и он убран с глаз. Настройка осталась в config.json, а
+    # здесь и сейчас автоотправку снимает только крестик.
+    check("автоотправка не возвращается на панель", panel._hit_auto is None and panel.skip_auto_enter())
 
     run_on_ui(panel._on_toggle_ai)
     check("нажатие кнопки включает обработку", panel.ai_enabled())

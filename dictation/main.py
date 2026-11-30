@@ -36,18 +36,21 @@ LOG_NAME = "dictation.log"
 _LOG_LOCK = threading.Lock()
 
 # Подписи моделей распознавания такие же, как в меню трея: по ним в меню
-# видно, какая модель работает сейчас.
+# видно, какая модель работает сейчас. В меню теперь только GigaAM и
+# Whisper Turbo; остальное помнится, чтобы работа на старом выборе не
+# теряла подпись.
 _STREAM_TRAY_LABELS = {
-    "t-one": "T-one, по ходу речи",
-    "zipformer-small": "Zipformer-small, по ходу речи",
-    "zipformer-small-int8": "Zipformer-small, по ходу речи",
-    "whisper-small": "Whisper-small, по ходу речи",
-    "whisper-medium": "Whisper-medium, по ходу речи",
+    "whisper-large-v3-turbo": "Whisper Turbo",
+    "t-one": "T-one",
+    "zipformer-small": "Zipformer-small",
+    "zipformer-small-int8": "Zipformer-small",
+    "whisper-small": "Whisper-small",
+    "whisper-medium": "Whisper-medium",
 }
 
 
 def stream_tray_label(recognition: str) -> str:
-    return _STREAM_TRAY_LABELS.get(recognition, "GigaAM (после остановки)")
+    return _STREAM_TRAY_LABELS.get(recognition, "GigaAM")
 
 
 def load_stream_model(recognition: str, cpu_threads: int):
@@ -71,7 +74,7 @@ def load_stream_model(recognition: str, cpu_threads: int):
         return None
 
 
-def _log_line(project_root: Path, message: str) -> None:
+def log_line(project_root: Path, message: str) -> None:
     """Записать строку в журнал приложения.
 
     Приложение запускается без консоли, и без журнала у него нет ни одного
@@ -120,7 +123,7 @@ def _install_crash_logging(project_root: Path) -> None:
         return f"СБОЙ {where}: {exc_type.__name__}: {exc}\n{text}"
 
     def _main_hook(exc_type, exc, tb) -> None:
-        _log_line(project_root, _format(exc_type, exc, tb, "главного потока"))
+        log_line(project_root, _format(exc_type, exc, tb, "главного потока"))
         # Прежнее поведение всё же не молчит там, где stderr всё-таки есть
         # (запуск из консоли при разработке).
         sys.__excepthook__(exc_type, exc, tb)
@@ -129,7 +132,7 @@ def _install_crash_logging(project_root: Path) -> None:
         if args.exc_type is SystemExit:
             return
         where = f"потока «{args.thread.name if args.thread else '?'}»"
-        _log_line(project_root, _format(args.exc_type, args.exc_value, args.exc_traceback, where))
+        log_line(project_root, _format(args.exc_type, args.exc_value, args.exc_traceback, where))
 
     sys.excepthook = _main_hook
     threading.excepthook = _thread_hook
@@ -154,7 +157,7 @@ def main() -> None:
     if not wait_single_instance():
         # Второй экземпляр молча выходит — а снаружи это выглядит как
         # «приложение не отвечает». Пишем причину в журнал.
-        _log_line(config.CONFIG_PATH.parent, "второй экземпляр уже запущен, выход")
+        log_line(config.CONFIG_PATH.parent, "второй экземпляр уже запущен, выход")
         return
 
     cfg = config.load_config()
@@ -164,13 +167,13 @@ def main() -> None:
     project_root = config.CONFIG_PATH.parent
     use_tray = args.tray
     busy = threading.Event()
-    _log_line(project_root, "запуск приложения")
+    log_line(project_root, "запуск приложения")
 
     # Панель и окно живут в своих потоках. Если что-то не поднялось,
     # причина ложится в журнал строкой с приставкой «интерфейс:», а диктовка
     # работает дальше без этой части.
     def _interface(message: str) -> None:
-        _log_line(project_root, f"интерфейс: {message}")
+        log_line(project_root, f"интерфейс: {message}")
 
     set_panel_logger(_interface)
     set_editor_logger(_interface)
@@ -268,7 +271,7 @@ def main() -> None:
 
     print("Загрузка модели распознавания речи...")
     print(f"Потоки CPU в настройках: {cfg['cpu_threads']} (применяются при запуске)")
-    _log_line(project_root, "загрузка модели распознавания речи")
+    log_line(project_root, "загрузка модели распознавания речи")
     # Какая модель работает: GigaAM (после остановки) или потоковая
     # (по ходу речи). Задаётся в меню трея и переживает перезапуск;
     # потоковая не заменяет GigaAM, а стоит рядом с ней.
@@ -281,7 +284,7 @@ def main() -> None:
         # Опечатка в настройках уже заменена GigaAM при чтении, так что
         # сюда приходит только настоящая поломка.
         if recognition != "gigaam":
-            _log_line(
+            log_line(
                 project_root,
                 f"потоковая модель «{recognition}» не загрузилась — работаю на GigaAM",
             )
@@ -291,6 +294,8 @@ def main() -> None:
             model=cfg["model"],
             cpu_threads=cfg["cpu_threads"],
             remove_fillers_enabled=cfg.get("remove_fillers", True),
+            pause_newline_s=float(cfg.get("pause_newline_s", 3.5)),
+            pause_paragraph_s=float(cfg.get("pause_paragraph_s", 7.0)),
         )
     else:
         transcriber = None
@@ -298,7 +303,7 @@ def main() -> None:
         f"stream/{recognition}, cpu" if stream_model is not None else transcriber.runtime_label()
     )
     print(f"Модель загружена ({runtime_label})")
-    _log_line(project_root, f"модель загружена: {runtime_label}")
+    log_line(project_root, f"модель загружена: {runtime_label}")
     if tray_app is not None:
         tray_app.set_runtime_info(runtime_label)
         tray_app.set_stream_label(stream_tray_label(cfg.get("recognition", "gigaam")))
@@ -327,7 +332,7 @@ def main() -> None:
             foreground=foreground_is,
             target_window=lambda: record_target_hwnd,
             append_space=bool(cfg["paste_append_space"]),
-            log=lambda message: _log_line(project_root, message),
+            log=lambda message: log_line(project_root, message),
             name=threading.current_thread().name,
         )
     def _start_stream_live() -> None:
@@ -347,7 +352,7 @@ def main() -> None:
                 cpu_threads=cfg["cpu_threads"],
                 on_text=None,
                 model_ref=stream_model,
-                log=lambda message: _log_line(project_root, message),
+                log=lambda message: log_line(project_root, message),
             )
         else:
             live = StreamingTranscriber(
@@ -357,7 +362,7 @@ def main() -> None:
                 model_ref=stream_model,
                 # Журнал модели: по нему видно, доходят ли слова и с какой
                 # секунды от нажатия F7. Пишется из потока модели.
-                log=lambda message: _log_line(project_root, message),
+                log=lambda message: log_line(project_root, message),
             )
         # Дописывание в поле: модель зовёт эту функцию на каждое законченное
         # слово, а в поле его ставит отдельный поток. Раньше здесь стоял
@@ -421,7 +426,7 @@ def main() -> None:
     def _log_foreground(where: str) -> None:
         """Что на переднем плане перед вставкой: для журнала цепочки."""
         fg_hwnd, fg_title, fg_class = window_info(capture_foreground_window())
-        _log_line(
+        log_line(
             project_root,
             f"{where}: на переднем плане hwnd={fg_hwnd}, «{fg_title}», класс={fg_class}",
         )
@@ -449,10 +454,10 @@ def main() -> None:
             print(f"Вставлено{suffix}: {text}")
         else:
             print("Не удалось вставить текст")
-            _log_line(project_root, "не удалось вставить текст")
+            log_line(project_root, "не удалось вставить текст")
             if text != raw_text:
                 print(f"Было распознано: {raw_text}")
-        _log_line(
+        log_line(
             project_root,
             f"{'вставлено' if pasted else 'НЕ вставлено'} ({len(text)} знаков)",
         )
@@ -474,7 +479,7 @@ def main() -> None:
 
         raw_text = merged_text(text)
         if not raw_text.strip():
-            _log_line(
+            log_line(
                 project_root,
                 (
                     "потоковое распознавание дало пустой текст, "
@@ -493,9 +498,7 @@ def main() -> None:
         if tray_app is not None:
             tray_app.set_live_text(text, active=False)
             tray_app.mark_transcribed()
-        use_ai = cfg.get("ai_enabled", False)
-        if tray_app is not None:
-            use_ai = tray_app.ai_enabled()
+        use_ai = _ai_decision()
         # Итог обработки ИИ. Когда она выключена, итога нет — и ниже это
         # проверяется явно: без такой строки обращение к `ai_error` падало
         # с UnboundLocalError уже после вставки текста.
@@ -514,9 +517,20 @@ def main() -> None:
             if tray_app is not None:
                 tray_app.finish_ai_stage(recovered=ai_error is None)
             if ai_error is not None:
-                _log_line(project_root, f"обработка через ИИ не удалась: {ai_error}")
+                log_line(project_root, f"обработка через ИИ не удалась: {ai_error}")
             if stream_cancel.is_set():
                 return
+            if not _ai_decision():
+                # Выключили посреди запроса: вставляем распознанное, ответ
+                # модели больше не нужен. Ждать ничего не приходится — он уже
+                # пришёл или вовсе не придёт.
+                log_line(
+                    project_root,
+                    "обработка через ИИ выключена во время запроса: вставляю распознанный текст",
+                )
+                text = raw_text
+                ai_error = None
+                use_ai = False
         if stream_cancel.is_set():
             return
         # Счёт этой диктовки: по нему в конце видно, сколько раз модель
@@ -561,7 +575,7 @@ def main() -> None:
             )
             typed_ok = pasted
             if pasted:
-                _log_line(
+                log_line(
                     project_root,
                     f"в поле дописано {len(tail)} знаков" + (" + Enter" if enter_sent else ""),
                 )
@@ -579,7 +593,7 @@ def main() -> None:
                 if tray_app is not None:
                     tray_app.add_transcription(text)
                 if pasted:
-                    _log_line(project_root, f"окно сменилось: вставлено целиком ({len(text)} знаков)")
+                    log_line(project_root, f"окно сменилось: вставлено целиком ({len(text)} знаков)")
         else:
             # По ходу речи ничего не вставлялось: обычная вставка целиком.
             # А если по ходу речи всё уже было в поле, второй раз вставлять
@@ -587,7 +601,7 @@ def main() -> None:
             # отдаёт слова по ходу, и последнее тоже уже стоит.
             if face.get("ever"):
                 typed_ok = True
-                _log_line(project_root, "в поле уже всё сказанное, дописывать нечего")
+                log_line(project_root, "в поле уже всё сказанное, дописывать нечего")
             else:
                 typed_ok = _deliver_text(text, raw_text, use_ai)
         pasted = typed_ok
@@ -599,13 +613,13 @@ def main() -> None:
             elif use_ai:
                 tray_app.clear_ai_error()
         if not pasted:
-            _log_line(
+            log_line(
                 project_root,
                 f"потоковая диктовка не вставлена, текст: {text[:200]}",
             )
         # Сколько шло после отпускания клавиши: потоковая модель дочищает
         # хвост и вставляет текст, и по этой цифре видно, стоит ли ждать.
-        _log_line(
+        log_line(
             project_root,
             f"потоковая диктовка: {len(audio) / SAMPLE_RATE:.1f} с речи, "
             f"{time.monotonic() - started_at:.1f} с на всё (включая вставку)"
@@ -616,6 +630,17 @@ def main() -> None:
             ),
         )
 
+    # Решение об обработке на момент вопроса, а не на момент вставки. Кнопку
+    # на панели можно нажать, пока идёт распознавание: ответ должен быть таким
+    # же, как если бы её нажали до записи. Позже нажатие уже не переписывает
+    # то, что решено: выключение посреди запроса к модели лишь отбрасывает её
+    # ответ, а вставляется то, что распознали.
+    def _ai_decision() -> bool:
+        use_ai = cfg.get("ai_enabled", False)
+        if tray_app is not None:
+            use_ai = tray_app.ai_enabled()
+        return use_ai
+
     def on_record_start() -> bool:
         nonlocal record_target_hwnd, cfg
         if recorder.is_recording():
@@ -625,7 +650,7 @@ def main() -> None:
             # это значит, что состояния разошлись, и молчание тут скрывает
             # поломку целиком.
             if hotkey is not None and not hotkey.is_active():
-                _log_line(
+                log_line(
                     project_root,
                     "нажатие при «записи» в микрофоне, о которой клавиша не знает: сбрасываю",
                 )
@@ -641,13 +666,13 @@ def main() -> None:
                 # только перезапуском. Снимаем флаг и работаем дальше.
                 message = "признак занятости залип, поток обработки уже завершился: снимаю"
                 print(message)
-                _log_line(project_root, message)
+                log_line(project_root, message)
                 busy.clear()
                 if hotkey is not None:
                     hotkey.reset_state()
                 reset_tray_idle()
             else:
-                _log_line(project_root, "предыдущая диктовка ещё обрабатывается, запись не начата")
+                log_line(project_root, "предыдущая диктовка ещё обрабатывается, запись не начата")
                 return False
         # Настройки перечитываются перед каждой записью: ключ к сервису
         # обработки правят руками в файле, а приложение живёт без окна.
@@ -657,7 +682,7 @@ def main() -> None:
         # Куда писать: номер, заголовок и класс окна. По этой строке видно,
         # то ли окно запомнили, и с чем потом сравнивается передний план.
         target_hwnd, target_title, target_class = window_info(record_target_hwnd)
-        _log_line(
+        log_line(
             project_root,
             (
                 f"целевое окно: hwnd={target_hwnd}, «{target_title}», "
@@ -697,7 +722,7 @@ def main() -> None:
                 # Показываем это человеку, чтобы не выглядело как зависание.
                 message = "запись уже идёт, повторный запуск пропущен"
                 print(message)
-                _log_line(project_root, message)
+                log_line(project_root, message)
                 busy.clear()
                 if tray_app is not None:
                     tray_app.set_activity("recording")
@@ -706,7 +731,7 @@ def main() -> None:
             # другой, и он может молчать. Строка при записи экономит разбор:
             # по ней видно, слушали ли fifine или веб-камеру.
             device_name = recorder.input_device_name()
-            _log_line(
+            log_line(
                 project_root,
                 f"запись начата: {device_name}" if device_name else "запись начата",
             )
@@ -718,7 +743,7 @@ def main() -> None:
             busy.clear()
             reset_tray_idle()
             print(f"Ошибка записи: {exc}")
-            _log_line(project_root, f"ошибка записи: {type(exc).__name__}: {exc}")
+            log_line(project_root, f"ошибка записи: {type(exc).__name__}: {exc}")
             return False
 
     def process_audio(
@@ -773,7 +798,7 @@ def main() -> None:
                         done / total,
                     )
 
-            _log_line(project_root, f"распознаю {audio_duration:.1f} с")
+            log_line(project_root, f"распознаю {audio_duration:.1f} с")
             # Полная тишина — это когда в самой записи все нули. Спрашивать
             # про буфер записывающего нельзя: к этому времени остановка его
             # уже очистила (stop_with_noise), и проверка каждый раз отвечала
@@ -782,7 +807,7 @@ def main() -> None:
                 # Ни одного ненулевого отсчёта: дело не в модели и не в
                 # громкости речи, а во входе. Называем это до распознавания,
                 # чтобы причину не искать в модели и в тексте.
-                _log_line(
+                log_line(
                     project_root,
                     (
                         f"вход отдал полную тишину за {audio_duration:.1f} с, "
@@ -798,7 +823,7 @@ def main() -> None:
                 print("Слишком короткая фраза, пропуск")
                 # Громкость и микрофон рядом: по ним видно, молчал человек
                 # или запись пришла пустой с другого входа.
-                _log_line(
+                log_line(
                     project_root,
                     (
                         f"распознан пустой текст, запись оставлена: "
@@ -821,9 +846,7 @@ def main() -> None:
             if progress_thread is not None:
                 progress_thread.join(timeout=1.0)
                 progress_thread = None
-            use_ai = cfg.get("ai_enabled", False)
-            if tray_app is not None:
-                use_ai = tray_app.ai_enabled()
+            use_ai = _ai_decision()
             if tray_app is not None and not (use_ai and not transcribe_cancel.is_set()):
                 # Распознавание — единственная ступень: доводим её до конца.
                 tray_app.mark_transcribed()
@@ -849,13 +872,26 @@ def main() -> None:
                     tray_app.finish_ai_stage(recovered=ai_error is None)
                 if transcribe_cancel.is_set():
                     return
-                if ai_error is not None:
+                if not _ai_decision():
+                    # Пока ждали ответ, обработку выключили на панели или в
+                    # меню. Ждать нечего: вставляем то, что распознали, а
+                    # сбой запроса человека уже не касается — он отменил
+                    # обработку сам.
+                    log_line(
+                        project_root,
+                        "обработка через ИИ выключена во время запроса: "
+                        "вставляю распознанный текст",
+                    )
+                    print("Обработку выключили во время запроса: вставляю распознанное")
+                    text = raw_text
+                    ai_error = None
+                elif ai_error is not None:
                     # Обработка не удалась — вставляем то, что распознали.
                     # Потерять диктовку из-за чужого сбоя нельзя.
                     print(f"Обработка через ИИ не удалась ({ai_error}), вставляю как есть")
                     # В журнал, а не только в консоль: приложение работает без
                     # окна, и без записи причину сбоя потом не восстановить.
-                    _log_line(project_root, f"обработка через ИИ не удалась: {ai_error}")
+                    log_line(project_root, f"обработка через ИИ не удалась: {ai_error}")
                 else:
                     print("Текст обработан через ИИ")
 
@@ -883,14 +919,14 @@ def main() -> None:
                 print(f"Вставлено{suffix}: {text}")
             else:
                 print("Не удалось вставить текст")
-                _log_line(project_root, "не удалось вставить текст")
+                log_line(project_root, "не удалось вставить текст")
                 if ai_error is None and text != raw_text:
                     print(f"Было распознано: {raw_text}")
 
             # В журнал — «вставлено» или «не удалось»: по одной строке видно,
             # дошёл ли распознанный текст до окна, и не приходится гадать,
             # потерялся он на вставке или его вовсе не было.
-            _log_line(
+            log_line(
                 project_root,
                 f"{'вставлено' if pasted else 'НЕ вставлено'} ({len(text)} знаков)",
             )
@@ -919,7 +955,7 @@ def main() -> None:
             if saved_path is not None and not text_delivered:
                 message = f"распознавание не завершилось, запись сохранена: {saved_path.name}"
                 print(message)
-                _log_line(project_root, message)
+                log_line(project_root, message)
             busy.clear()
             reset_tray_idle()
 
@@ -942,7 +978,7 @@ def main() -> None:
         # что работа началась, и больше ничего. По паре строк причина
         # видна глазами — где оборвалось и сколько шло.
         started = time.monotonic()
-        _log_line(project_root, "обработка начата")
+        log_line(project_root, "обработка начата")
         failure: str | None = None
         try:
             process_audio(audio, saved_path, noise)
@@ -954,7 +990,7 @@ def main() -> None:
             failure = f"{type(exc).__name__}: {exc}"
             message = f"сбой обработки диктовки: {failure}"
             print(message)
-            _log_line(project_root, message)
+            log_line(project_root, message)
         finally:
             busy.clear()
             _set_processing_thread(None)
@@ -965,9 +1001,9 @@ def main() -> None:
             # Сбой уже записан строкой выше — повторять «закончил» за ним
             # незачем: выйдет две записи об одном событии.
             if failure is None:
-                _log_line(project_root, f"обработка закончена за {elapsed:.1f} с")
+                log_line(project_root, f"обработка закончена за {elapsed:.1f} с")
             else:
-                _log_line(project_root, f"обработка прервана через {elapsed:.1f} с")
+                log_line(project_root, f"обработка прервана через {elapsed:.1f} с")
 
     def _process_stream_guarded(
         text: str,
@@ -986,7 +1022,7 @@ def main() -> None:
         except BaseException as exc:  # noqa: BLE001 — приложение не должно замереть
             failure = f"{type(exc).__name__}: {exc}"
             print(f"сбой потоковой диктовки: {failure}")
-            _log_line(project_root, f"сбой потоковой диктовки: {failure}")
+            log_line(project_root, f"сбой потоковой диктовки: {failure}")
         finally:
             busy.clear()
             _set_processing_thread(None)
@@ -994,9 +1030,9 @@ def main() -> None:
                 hotkey.reset_state()
             reset_tray_idle()
             if failure is None:
-                _log_line(project_root, "обработка закончена")
+                log_line(project_root, "обработка закончена")
             else:
-                _log_line(project_root, "обработка прервана")
+                log_line(project_root, "обработка прервана")
 
     def on_record_stop() -> bool:
         if not recorder.is_recording():
@@ -1004,7 +1040,7 @@ def main() -> None:
             # было 29 октября, когда микрофон отключился от USB: запись
             # считалась начатой, а остановка тихо выходила, и в журнале не
             # оставалось ни строки о поломке.
-            _log_line(project_root, "остановка: запись уже не идёт, останавливать нечего")
+            log_line(project_root, "остановка: запись уже не идёт, останавливать нечего")
             return False
         stop_started = time.monotonic()
         if cfg.get("sound_feedback"):
@@ -1025,7 +1061,7 @@ def main() -> None:
             # взведённым, и дальше ни одно нажатие не начинало запись:
             # снаружи это «включается, слушает и перестаёт работать».
             print(f"Ошибка остановки записи: {exc}")
-            _log_line(project_root, f"ошибка остановки записи: {exc}")
+            log_line(project_root, f"ошибка остановки записи: {exc}")
             _stop_stream_live()
             busy.clear()
             reset_tray_idle()
@@ -1035,7 +1071,7 @@ def main() -> None:
             # Пусто: сказанного не хватило на минуту разборчивой записи.
             # Самая частая причина — микрофон отключился или выбран тот, что
             # молчит. Без строки в журнале это неотличимо от нормальной паузы.
-            _log_line(
+            log_line(
                 project_root,
                 "запись пуста: микрофон ничего не собрал "
                 "(отключён или выбран молчащий)",
@@ -1052,7 +1088,7 @@ def main() -> None:
         if saved is not None:
             # Длительность рядом с именем: по одной строке видно, сколько
             # человек говорил, и не надо открывать файл, чтобы это понять.
-            _log_line(
+            log_line(
                 project_root,
                 f"запись сохранена: {saved.name} ({len(audio) / SAMPLE_RATE:.1f} с)",
             )
@@ -1127,7 +1163,7 @@ def main() -> None:
     hotkey.start()
     remote_trigger.start()
     if hotkey.is_listening():
-        _log_line(project_root, f"слушатель клавиш запущен: {cfg['hotkey']} ({cfg['hotkey_mode']})")
+        log_line(project_root, f"слушатель клавиш запущен: {cfg['hotkey']} ({cfg['hotkey_mode']})")
     else:
         # Слушатель клавиш может не подняться, если приложение с большими
         # правами перехватывает ввод. Без этой записи поломка выглядит как
@@ -1138,7 +1174,7 @@ def main() -> None:
             "либо в перехвате ввода."
         )
         print(message)
-        _log_line(project_root, message)
+        log_line(project_root, message)
         if tray_app is not None:
             tray_app.notify_hotkey_failed()
     try:

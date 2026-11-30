@@ -22,14 +22,24 @@ from dictation.tray_icon import make_icon
 ActivityState = Literal["idle", "recording", "transcribing", "processing"]
 _HISTORY_SIZE = 3
 _PREVIEW_LEN = 48
-# Выбор модели распознавания. Подпись -> значение в config.json. Потоковые
-# модели пишут текст по ходу речи, GigaAM — после остановки записи.
+# Выбор модели распознавания. Подпись -> значение в config.json. В меню
+# одна рабочая модель — GigaAM: она распознаёт запись после остановки и
+# успевает за речью на этом процессоре. Потоковые модели из меню убраны:
+# диктовку по ходу речи человек не использует, а T-one и Zipformer-small
+# ещё и удалены с диска. Код их помнит (см. _HIDDEN_MODEL_LABELS): выбор,
+# оставшийся в настройках с прежних времён, не теряется.
 _STREAM_LABELS = {
-    "GigaAM (после остановки)": "gigaam",
-    "T-one, по ходу речи": "t-one",
-    "Zipformer-small, по ходу речи": "zipformer-small",
-    "Whisper-small, по ходу речи": "whisper-small",
-    "Whisper-medium, по ходу речи": "whisper-medium",
+    "GigaAM": "gigaam",
+}
+# Модели, которые в меню не показываются, но работу помнят: подпись для них
+# берётся отсюда, чтобы в меню не висела модель, которой в нём нет.
+_HIDDEN_MODEL_LABELS = {
+    "whisper-large-v3-turbo": "Whisper Turbo",
+    "t-one": "T-one",
+    "zipformer-small": "Zipformer-small",
+    "zipformer-small-int8": "Zipformer-small",
+    "whisper-small": "Whisper-small",
+    "whisper-medium": "Whisper-medium",
 }
 # Расширенный вид окна и признак «служебное окно»: такое окно Windows не
 # показывает на панели задач отдельной кнопкой.
@@ -183,6 +193,9 @@ class TrayApp:
             on_abort=self._handle_abort,
             on_stop_recording=self._handle_stop_recording,
             on_toggle_ai=self._handle_toggle_ai,
+            # Окно промпта открывается долгим нажатием на ползунок
+            # «Обработка ИИ»: пункта в меню трея больше нет.
+            on_edit_prompt=self.open_prompt_editor,
             ai_enabled=self._ai_enabled,
             ai_ready=bool(str(cfg.get("ai_api_key", "")).strip()),
             style=self._panel_style,
@@ -281,11 +294,19 @@ class TrayApp:
         self._refresh_menu()
 
     def set_stream_label(self, label: str) -> None:
-        """Как назвать потоковую модель в меню выбора."""
-        if label not in _STREAM_LABELS:
+        """Как назвать модель распознавания в меню выбора.
+
+        Принимается и подпись, и значение из `config.json`: убранные из меню
+        модели тоже сюда приходят, и записанное значение не должно теряться.
+        """
+        if label in _STREAM_LABELS:
+            self._stream_model = _STREAM_LABELS[label]
+            self._refresh_menu()
             return
-        self._stream_model = label
-        self._refresh_menu()
+        known = tuple(_STREAM_LABELS.values()) + tuple(_HIDDEN_MODEL_LABELS)
+        if label in known:
+            self._stream_model = label
+            self._refresh_menu()
 
     def set_tooltip(self, text: str) -> None:
         self._idle_tooltip = text
@@ -454,28 +475,31 @@ class TrayApp:
             ),
             pystray.MenuItem(
                 "Распознавание",
-                pystray.Menu(
-                    *[
-                        pystray.MenuItem(
-                            label,
-                            self._select_recognition(value),
-                            checked=lambda _item, value=value: self._stream_model == value,
-                            radio=True,
-                        )
-                        for label, value in _STREAM_LABELS.items()
-                    ]
-                ),
+                pystray.Menu(*self._recognition_menu_items()),
             ),
             pystray.MenuItem(
                 "Потоки CPU (перезагрузка)",
                 pystray.Menu(*cpu_items),
             ),
+            # Включение обработки — подменю с двумя переключателями, как
+            # «Режим клавиши»: галочка-вкл/выкл не говорила, что за галочка.
             pystray.MenuItem(
                 "Обработка через ИИ",
-                self._toggle_ai,
-                checked=lambda _item: self._ai_enabled,
+                pystray.Menu(
+                    pystray.MenuItem(
+                        "Включена",
+                        self._select_ai(True),
+                        checked=lambda _item: self._ai_enabled,
+                        radio=True,
+                    ),
+                    pystray.MenuItem(
+                        "Выключена",
+                        self._select_ai(False),
+                        checked=lambda _item: not self._ai_enabled,
+                        radio=True,
+                    ),
+                ),
             ),
-            pystray.MenuItem("Промпт обработки…", self._edit_prompt),
             pystray.MenuItem(
                 "Микрофон",
                 pystray.Menu(*self._microphone_menu_items()),
@@ -488,6 +512,36 @@ class TrayApp:
             pystray.MenuItem("Перезагрузить", self._restart),
             pystray.MenuItem("Выход", self._exit),
         )
+
+    def _recognition_menu_items(self) -> list[pystray.MenuItem]:
+        """Пункты подменю «Распознавание».
+
+        Модель, записанная раньше и убранная из меню (например `t-one`),
+        пунктом всё равно видна: иначе в меню не было бы отмечено ничего, и
+        непонятно, чем телефон работает. Пункт убранной модели выключен:
+        вернуть её можно только правкой `config.json`.
+        """
+        items = [
+            pystray.MenuItem(
+                label,
+                self._select_recognition(value),
+                checked=lambda _item, value=value: self._stream_model == value,
+                radio=True,
+            )
+            for label, value in _STREAM_LABELS.items()
+        ]
+        if self._stream_model in _HIDDEN_MODEL_LABELS:
+            label = _HIDDEN_MODEL_LABELS[self._stream_model]
+            items.append(
+                pystray.MenuItem(
+                    f"{label} (убрана из меню)",
+                    None,
+                    checked=lambda _item: True,
+                    radio=True,
+                    enabled=False,
+                )
+            )
+        return items
 
     def microphone(self) -> str:
         return self._microphone
@@ -572,7 +626,7 @@ class TrayApp:
         return _handler
 
     def _select_recognition(self, value: str) -> Callable[[pystray.Icon, pystray.MenuItem], None]:
-        """Выбрать модель распознавания: GigaAM после остановки или потоковую."""
+        """Выбрать модель распознавания. В меню сейчас одна — GigaAM."""
 
         def _handler(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
             if self._stream_model == value:
@@ -598,6 +652,22 @@ class TrayApp:
 
         return _handler
 
+    def _select_ai(self, enabled: bool) -> Callable[[pystray.Icon, pystray.MenuItem], None]:
+        """Пункт подменю «Обработка через ИИ»: включена или выключена.
+
+        Делает то же, что и прежняя галочка-переключатель: переключает,
+        запоминает в настройках и говорит панели, чтобы её ползунок не
+        врал.
+        """
+
+        def _handler(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+            if self._ai_enabled == enabled:
+                return
+            self._status_panel.set_ai_default(enabled)
+            self._save_ai_enabled(enabled)
+
+        return _handler
+
     def _toggle_ai(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
         """Меню трея и кнопка панели делают одно и то же: переключают и запоминают."""
         enabled = not self._ai_enabled
@@ -607,6 +677,7 @@ class TrayApp:
         self._save_ai_enabled(enabled)
 
     def _edit_prompt(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+        """Открыть окно промпта. В меню пункта больше нет: вход — с панели."""
         self.open_prompt_editor()
 
     def _toggle_autostart(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:

@@ -5,8 +5,10 @@ from collections.abc import Callable
 
 import numpy as np
 
-from dictation.chunking import format_text, join_texts, split
+from dictation import chunking
+from dictation.chunking import format_text, split
 from dictation.cleanup import load_fillers, remove_fillers
+from dictation.pauses import find_pauses, join_parts, piece_bounds, separators
 from dictation.recorder import SAMPLE_RATE
 from transcribe import load_model, transcribe_gigaam
 
@@ -58,16 +60,40 @@ def _useful(text: str) -> bool:
     return len(word) > 2 and word not in _NOISE_WORDS
 
 
+def _log_pauses(message: str) -> None:
+    """Строка о паузах в журнал приложения (`dictation.log`).
+
+    Пишется через тот же журнал, что и остальное приложение: отдельного
+    журнала у модели нет, а без строки не видно, почему текст вышел одной
+    строкой там, где человек молчал.
+    """
+    try:
+        from dictation.main import log_line  # noqa: PLC0415
+
+        log_line(message)
+    except Exception:  # noqa: BLE001 — журнал не должен ронять распознавание
+        try:
+            print(message)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class Transcriber:
     def __init__(
         self,
         model: str = "v3_e2e_rnnt",
         cpu_threads: int = 0,
         remove_fillers_enabled: bool = True,
+        pause_newline_s: float = 3.5,
+        pause_paragraph_s: float = 7.0,
     ) -> None:
         self._model_name = model
         self._remove_fillers = remove_fillers_enabled
         self._fillers = load_fillers() if remove_fillers_enabled else []
+        # Пороги пауз: сколько молчания рождает новую строку и новый абзац
+        # (см. `pauses`). Ноль у любого — эта ступень не ставится.
+        self.pause_newline_s = max(0.0, float(pause_newline_s))
+        self.pause_paragraph_s = max(0.0, float(pause_paragraph_s))
         self._lock = threading.Lock()
         self._model, self._device, self._compute_type = load_model(model, cpu_threads)
 
@@ -116,24 +142,99 @@ class Transcriber:
         вовсе — модель обучена на коротких фразах, и обработка на этом встаёт.
         `on_progress` получает (готово кусков, всего кусков): на длинной
         диктовке это единственный признак, что работа идёт, а не зависла.
+
+        Между кусками ставятся строки и абзацы по паузам в речи: куски
+        режутся по времени, а паузы — по человеку, и совпадают они редко.
         """
         with self._lock:
-            pieces = split(audio, SAMPLE_RATE)
-            if not pieces:
-                return ""
+            if not len(audio):
+                return ''
             # Текст строчными буквами возвращает сама модель, поэтому
-            # предложения собираются здесь: иначе вставленная диктовка
-            # выглядит как одна сплошная строчка без заглавных и точек.
-            if len(pieces) == 1:
-                return self._postprocess(format_text(self._recognize(pieces[0])))
-
+            # предложения собираются внутри куска (см. ormat_text), а
+            # между кусками ставятся строки и абзацы по паузам.
+            pieces = self._split(audio)
             parts: list[str] = []
             total = len(pieces)
             for index, piece in enumerate(pieces, start=1):
-                parts.append(format_text(self._recognize(piece)))
+                # Пустой кусок (один звук) модель не читает: он держит
+                # паузу на месте, чтобы её увидела разбивка.
+                parts.append(format_text(self._recognize(piece)) if len(piece) else '')
                 if on_progress is not None:
                     try:
                         on_progress(index, total)
                     except Exception:
                         pass
-            return self._postprocess(join_texts(parts))
+            seps = self._separators(audio, pieces)
+            joined = format_text(join_parts(parts, seps))
+            return self._postprocess(joined)
+
+    def _split(self, audio: np.ndarray) -> list[np.ndarray]:
+        """Куски записи для модели.
+
+        Нарезка та же, что была: куски до тридцати секунд по самому тихому
+        месту. Пауза видна, только если она кончилась внутри куска: паузу
+        на стыке кусков не видит ни нарезка, ни модель, и такие паузы
+        ложатся в журнал строкой `pauses`. Опыт с нарезкой под паузы
+        (куски по двадцать секунд, короткий хвост переезжает в предыдущий
+        кусок) описан в README: длинный кусок распознаётся быстрее, но
+        текст на нём хуже, поэтому оставлена прежняя нарезка.
+        """
+        pieces = chunking.split(audio, SAMPLE_RATE)
+        if not pieces:
+            return []
+        if self.pause_newline_s <= 0 and self.pause_paragraph_s <= 0:
+            return pieces
+        return chunking.merge_pieces(pieces, SAMPLE_RATE)
+
+    def _separators(self, audio: np.ndarray, pieces: list[np.ndarray]) -> list[str]:
+        """Чем кончается каждый кусок, кроме последнего: '', '\\n' или '\\n\\n'.
+
+        Пороги выключены — разделителей нет. Иначе на каждый стык кусков
+        пускается окно вокруг стыка: пауза может быть только там, а тишину
+        по всей записи искать не нужно — стыков немного.
+        """
+        if self.pause_newline_s <= 0 and self.pause_paragraph_s <= 0:
+            return [""] * (len(pieces) - 1)
+        bounds = piece_bounds(pieces)
+        reach = int((self.pause_paragraph_s + 1.0) * SAMPLE_RATE)
+        gaps: list[float] = []
+        for (_start_a, end_a), (start_b, _end_b) in zip(bounds, bounds[1:]):
+            window_start = max(0, end_a - reach)
+            window_end = min(len(audio), start_b + reach)
+            local = find_pauses(audio[window_start:window_end], SAMPLE_RATE)
+            # Пауза по стыку: она начинается до конца одного куска и
+            # кончается после начала другого. Ищу в окне, а не по всей
+            # записи: пауза мимо стыка на текст не влияет.
+            gaps.append(_overlap_pause(local, window_start, end_a, start_b))
+        _log_pauses(
+            f"паузы на стыках кусков ({self._model_name}): "
+            + (
+                ", ".join(
+                    f"{end / SAMPLE_RATE:.1f} с — пауза {gap:.1f} с"
+                    for (_start, end), gap in zip(bounds, gaps)
+                    if gap > 0
+                )
+                or "ни одной"
+            )
+        )
+        return separators(gaps, self.pause_newline_s, self.pause_paragraph_s)
+
+
+def _overlap_pause(
+    local: list[tuple[float, float, float]],
+    window_start: int,
+    end_a: int,
+    start_b: int,
+) -> float:
+    """Пауза по стыку двух кусков: начинается до его конца, кончается после.
+
+    Ищется в окне вокруг стыка: находка длиной «ноль» — это стык внутри
+    речи, а не пауза.
+    """
+    best = 0.0
+    for begin, finish, length in local:
+        begin_count = window_start + begin * SAMPLE_RATE
+        finish_count = window_start + finish * SAMPLE_RATE
+        if finish_count >= end_a - SAMPLE_RATE * 0.3 and begin_count <= start_b + SAMPLE_RATE * 0.3:
+            best = max(best, length)
+    return best

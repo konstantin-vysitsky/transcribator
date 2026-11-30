@@ -216,6 +216,7 @@ def test_tray_menu() -> None:
     app._panel_style = "black"
     app._panel_theme = "auto"
     app._microphone = ""
+    app._stream_model = "gigaam"
     app._history = __import__("collections").deque(maxlen=3)
     app._history_lock = __import__("threading").Lock()
 
@@ -223,11 +224,26 @@ def test_tray_menu() -> None:
     texts = [str(item.text) for item in menu.items]
     print(f"       пункты: {texts}")
     check("пункт обработки есть", "Обработка через ИИ" in texts)
-    check("пункт промпта есть", "Промпт обработки…" in texts)
+    # Промпт из меню первого уровня убран: окно открывается с панели долгим
+    # нажатием на ползунок «Обработка ИИ».
+    check("пункта промпта в меню нет", "Промпт обработки…" not in texts)
     check("прочие пункты не потеряны", "Перезагрузить" in texts and "Выход" in texts)
 
     ai_item = next(item for item in menu.items if str(item.text) == "Обработка через ИИ")
-    check("пункт с галочкой", ai_item.checked is not None)
+    check("у обработки подменю, а не галочка", isinstance(ai_item.submenu, pystray.Menu))
+    ai_labels = [str(i.text) for i in ai_item.submenu.items]
+    print(f"       обработка: {ai_labels}")
+    check("в подменю два переключателя", ai_labels == ["Включена", "Выключена"], ai_labels)
+    check(
+        "переключатели не галочки, а радиокнопки",
+        all(getattr(i, "radio", False) for i in ai_item.submenu.items),
+    )
+    checked = [i for i in ai_item.submenu.items if i.checked]
+    check(
+        "отмечено «Включена», когда обработка включена",
+        [str(i.text) for i in checked] == ["Включена"],
+        [str(i.text) for i in checked],
+    )
 
     check("объект pystray.Menu собран", isinstance(menu, pystray.Menu))
 
@@ -369,6 +385,13 @@ def test_default_prompt_content() -> None:
     lowered = DEFAULT_PROMPT.lower()
     for word in ["смысл", "знаки препинания", "заглавные буквы", "абзацы", "списком"]:
         check(f"в промпте есть «{word}»", word in lowered)
+    # Абзацы диктуются по паузам и приходят в модель отдельными кусками:
+    # промпт просит не перескакивать между ними.
+    check(
+        "промпт просит обрабатывать абзац отдельно",
+        "каждый присланный кусок" in lowered,
+        DEFAULT_PROMPT[:80],
+    )
     for word in ["не выдумывай", "переписывать", "добавлять"]:
         check(f"в промпте есть запрет «{word}»", word in lowered)
     check(
@@ -413,7 +436,13 @@ def test_default_prompt_content() -> None:
 
 
 def test_recognition_choice() -> None:
-    """Выбор распознавания: GigaAM остаётся, потоковые переключаются и запоминаются."""
+    """Выбор распознавания: в меню одна рабочая модель — GigaAM.
+
+    Старые потоковые (T-one, Zipformer-small, Whisper-small, medium) из меню
+    убраны и с диска удалены: диктовкой по ходу речи человек не пользуется.
+    Whisper Turbo на этом процессоре за речью не успевает, поэтому пункта
+    нет и у него. Проверка падает, если кто-то вернёт пункт в меню.
+    """
     print("выбор распознавания:")
     from dictation.tray import TrayApp
 
@@ -424,25 +453,40 @@ def test_recognition_choice() -> None:
         config.CONFIG_PATH = Path(tmp.name) / "config.json"
         config.LOCAL_CONFIG_PATH = Path(tmp.name) / "config.local.json"
         fresh = config.load_config()
-        check("по умолчанию GigaAM после остановки", fresh["recognition"] == "gigaam", fresh["recognition"])
+        check("по умолчанию GigaAM", fresh["recognition"] == "gigaam", fresh["recognition"])
 
         app = TrayApp(project_root=Path(tmp.name), status_text="x", on_exit=lambda: None)
         menu = app._build_menu()
         item = next(i for i in menu.items if str(i.text) == "Распознавание")
         labels = [str(i.text) for i in item.submenu.items] if item.submenu else []
+        print(f"       модели: {labels}")
+        check("в меню GigaAM", "GigaAM" in labels, labels)
+        check("в меню одна модель", labels == ["GigaAM"], labels)
         check(
-            "в меню обе модели и GigaAM",
-            any("T-one" in l for l in labels)
-            and any("Zipformer" in l for l in labels)
-            and any("GigaAM" in l for l in labels),
+            "старых потоковых и Whisper в меню нет",
+            not any(
+                mark in label
+                for label in labels
+                for mark in ("T-one", "Zipformer", "Whisper")
+            ),
             labels,
         )
+        check(
+            "подписи без «по ходу речи»",
+            not any("по ходу речи" in label for label in labels),
+            labels,
+        )
+        check("GigaAM отмечена", True in [bool(i.checked) for i in item.submenu.items])
 
-        app._select_recognition("t-one")(None, None)
-        check("потоковая модель записана", config.load_config()["recognition"] == "t-one")
+        app._select_recognition("whisper-large-v3-turbo")(None, None)
+        check(
+            "выбор значения записан",
+            config.load_config()["recognition"] == "whisper-large-v3-turbo",
+            config.load_config()["recognition"],
+        )
         check("выбор переживает перезапуск", TrayApp(
             project_root=Path(tmp.name), status_text="x", on_exit=lambda: None
-        )._stream_model == "t-one")
+        )._stream_model == "whisper-large-v3-turbo")
 
         app._select_recognition("gigaam")(None, None)
         check("возврат на GigaAM записан", config.load_config()["recognition"] == "gigaam")
@@ -455,7 +499,36 @@ def test_recognition_choice() -> None:
             "чужое значение в файле становится GigaAM",
             _normalized("нет такой модели") == "gigaam",
         )
+        check(
+            "Whisper Turbo известен настройкам",
+            _normalized("whisper-large-v3-turbo") == "whisper-large-v3-turbo",
+        )
         check("известное значение остаётся", _normalized("zipformer-small") == "zipformer-small")
+
+        # Выбор, оставшийся с прежних времён, виден в меню отметкой, но
+        # вернуть модель пунктом нельзя: в меню её нет, а у T-one и
+        # Zipformer ещё и нет файлов на диске.
+        leftover = TrayApp(project_root=Path(tmp.name), status_text="x", on_exit=lambda: None)
+        leftover.set_stream_label("t-one")
+        leftover_menu = leftover._build_menu()
+        leftover_item = next(i for i in leftover_menu.items if str(i.text) == "Распознавание")
+        leftover_labels = [str(i.text) for i in leftover_item.submenu.items]
+        print(f"       при старом выборе: {leftover_labels}")
+        check(
+            "убранная модель видна отметкой, но выключена",
+            any("убрана из меню" in label for label in leftover_labels),
+            leftover_labels,
+        )
+        check(
+            "пунктов T-one и Zipformer всё равно нет",
+            not any(label in ("T-one", "Zipformer-small") for label in leftover_labels),
+            leftover_labels,
+        )
+        check(
+            "выбор не потерян",
+            leftover._stream_model == "t-one",
+            leftover._stream_model,
+        )
     finally:
         config.CONFIG_PATH = original_path
         config.LOCAL_CONFIG_PATH = original_local

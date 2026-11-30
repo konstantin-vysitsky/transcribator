@@ -2,11 +2,26 @@
 
 Забыть сброс легко: `_render` рисует только то, что лежит в полях, и
 заполненная полоса прошлой диктовки переезжает в новую.
+
+Запуск: `.venv\\Scripts\\python.exe tests\\test_status_panel.py`
+
+Кроме полей проверяется живая панель во время распознавания: нет «Готово»
+и «Говорите…», переключатель «Обработка ИИ» остался и срабатывает, ползунка
+автоотправки нет. Снимок ложится в `tests/panel-transcribing.png`.
 """
 
+import ctypes
+import sys
+import threading
 import time
+from ctypes import wintypes
+from pathlib import Path
 
-from dictation.status_panel import _TkStatusPanel
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from dictation.status_panel import StatusPanel, _TkStatusPanel  # noqa: E402
 
 
 class _Panel(_TkStatusPanel):
@@ -66,3 +81,265 @@ def test_step_change_keeps_bars() -> None:
     _TkStatusPanel._reset_stages(panel, "transcribing")
     assert panel._shown == 1.0
     assert panel._ai_shown == 1.0
+
+
+# --- живая панель: низ во время распознавания, переключение ИИ на ходу ----
+
+_SR = 16000
+FAILURES: list[str] = []
+
+
+def check(name: str, ok: bool, detail: object = "") -> None:
+    print(f"  {'ок   ' if ok else 'ПЛОХО'} {name}" + ("" if ok else f" {detail}"))
+    if not ok:
+        FAILURES.append(name)
+
+
+def _speech(seconds: float, level: float = 0.06) -> np.ndarray:
+    """«Речь» для снимка полос: ровный звук, паузы между ним — тишина."""
+    t = np.arange(int(seconds * _SR)) / _SR
+    return (np.sin(2 * np.pi * 180.0 * t) * level).astype(np.float32)
+
+
+def _silence(seconds: float) -> np.ndarray:
+    return np.zeros(int(seconds * _SR), dtype=np.float32)
+
+
+def test_panel_during_transcribing() -> None:
+    """Пока идёт распознавание: нет «Готово», нет «Говорите», есть ИИ и крестик.
+
+    Пастбище, которое проверка ловит: нижняя полоса с переключателем
+    «Обработка ИИ» раньше пропадала на время распознавания, и человек не
+    мог решить на ходу, идёт ли текст через модель.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    import numpy as np
+
+    from dictation.status_panel import _DONE_W, _GAP, _ABORT
+
+    print("панель во время распознавания:")
+    panel = StatusPanel(ai_enabled=False, ai_ready=True)
+    root = panel._root
+    window = panel._window
+    assert root is not None and window is not None
+    try:
+        panel.update("transcribing", "12 сек · ~8 сек осталось", 0.42)
+        for _ in range(40):
+            time.sleep(0.05)
+            if panel._hit_ai is not None:
+                break
+        time.sleep(0.4)
+
+        check("«Готово» на время распознавания убрано", panel._hit_stop is None, panel._hit_stop)
+        check("переключатель ИИ остался виден", panel._hit_ai is not None, panel._hit_ai)
+        check("переключатель ИИ занял нижнюю полосу", panel._bottom_ai_only)
+        check("ползунка автоотправки на панели нет", panel._hit_auto is None)
+        # Крестик: правый край, в 16 точках от края, 32 точки шириной.
+        box = panel._hit_ai
+        scale = panel._scale
+        check(
+            "переключатель внизу на всю ширину",
+            box is not None
+            and abs(box[0] - 16 * scale) <= 2
+            and abs(box[2] - 380 * scale) <= 2,
+            box,
+        )
+        check(
+            "крестик отмены на месте",
+            panel._hit_abort is not None,
+            panel._hit_abort,
+        )
+        check(
+            "ИИ и крестик в разных строках",
+            box is not None
+            and panel._hit_abort is not None
+            and panel._hit_abort[3] <= box[1],
+            (box, panel._hit_abort),
+        )
+
+        # Нажатие по ползунку ИИ, как живой клик: меняет состояние и уходит
+        # наружу — main.py по нему решает, идёт ли текст через модель.
+        clicks: list[bool] = []
+        original_notify = panel._notify_toggle_ai
+
+        def notify(enabled: bool) -> None:
+            clicks.append(enabled)
+
+        panel._notify_toggle_ai = notify
+        try:
+
+            class _Event:
+                widget = panel._label
+                state = 0
+
+                def __init__(self, hit) -> None:
+                    self.x = (hit[0] + hit[2]) // 2
+                    self.y = (hit[1] + hit[3]) // 2
+                    self.x_root = self.x
+                    self.y_root = self.y
+
+            event = _Event(panel._hit_ai)
+            panel._on_mouse_down(event)
+            panel._on_release(event)
+            check(
+                "переключение ИИ во время распознавания сработало",
+                panel.ai_enabled() is True and clicks == [True],
+                (panel.ai_enabled(), clicks),
+            )
+            panel._on_mouse_down(event)
+            panel._on_release(event)
+            check(
+                "выключение ИИ во время распознавания сработало",
+                panel.ai_enabled() is False and clicks == [True, False],
+                (panel.ai_enabled(), clicks),
+            )
+        finally:
+            panel._notify_toggle_ai = original_notify
+
+        # Долгое нажатие на тот же ползунок открывает окно промпта: это
+        # единственный вход в него, пункта «Промпт обработки…» в меню нет.
+        opened: list[bool] = []
+        panel._on_edit_prompt = lambda: opened.append(True)
+        event = _Event(panel._hit_ai)
+        panel._on_mouse_down(event)
+        panel._long_press = {"until": time.monotonic() - 0.01}
+        panel._on_release(event)
+        check("долгое нажатие открывает окно промпта", opened == [True], opened)
+        opened.clear()
+        event = _Event(panel._hit_ai)
+        panel._on_mouse_down(event)
+        panel._on_release(event)
+        check("короткое нажатие окно не открывает", opened == [], opened)
+
+        # Снимок: на нём видно, что подписи нет, «Готово» нет, полоса ИИ есть.
+        picture = _window_image(window, root)
+        path = Path(__file__).resolve().parent / "panel-transcribing.png"
+        picture.save(path)
+        print(f"       снимок: {path}")
+        dark = (np.asarray(picture.convert("L")) < 90).astype(np.float32)
+        scale = panel._scale
+        status_top = int(14 * scale)
+        status_bottom = int((14 + 34) * scale)
+        # «Готово» стояло бы от 16 точек до крестика; проверяем место
+        # между началом строки (после кружка) и ползунком ИИ.
+        strip = dark[status_top:status_bottom, int(60 * scale): int(240 * scale)]
+        check(
+            "в строке состояния нет подписи",
+            float(strip.mean()) < 0.01,
+            round(float(strip.mean()), 4),
+        )
+        switch_box = panel._hit_ai
+        assert switch_box is not None
+        # Снимок шире экрана кратно масштабу: тогда и место, и рисунок
+        # считаются в пикселях экрана — так проще.
+        pixel = picture.width / (396.0)
+        region = picture.crop(
+            (
+                int(switch_box[0] * pixel),
+                int(switch_box[1] * pixel),
+                int(switch_box[2] * pixel),
+                int(switch_box[3] * pixel),
+            )
+        ).convert("L")
+        # У включённой полосы яркий кружок и светлая надпись: тёмных точек
+        # на ней много и они не одной кучей.
+        dark_share = float((np.asarray(region) < 120).astype(np.float32).mean())
+        check(
+            "полоса ИИ нарисована",
+            dark_share > 0.04,
+            round(dark_share, 4),
+        )
+
+        panel.update("recording")
+        time.sleep(0.4)
+        check("на записи «Готово» снова есть", panel._hit_stop is not None)
+        check("на записи автоотправки нет", panel._hit_auto is None)
+        check("на записи ИИ остался половинкой", not panel._bottom_ai_only)
+    finally:
+        panel.stop()
+        time.sleep(0.4)
+
+
+def _window_image(window, root):
+    """Снимок окна панели через PrintWindow: снимок экрана здесь врёт."""
+    from PIL import Image
+
+    result: dict = {}
+
+    def worker() -> None:
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        window.update_idletasks()
+        hwnd = window.winfo_id()
+        parent = user32.GetParent(hwnd) or hwnd
+        rect = wintypes.RECT()
+        user32.GetWindowRect(parent, ctypes.byref(rect))
+        width = max(1, rect.right - rect.left)
+        height = max(1, rect.bottom - rect.top)
+        window_dc = user32.GetWindowDC(parent)
+        mem_dc = gdi32.CreateCompatibleDC(window_dc)
+        bitmap = gdi32.CreateCompatibleBitmap(window_dc, width, height)
+        gdi32.SelectObject(mem_dc, bitmap)
+        try:
+            user32.PrintWindow(parent, mem_dc, 2)
+
+            class _Header(ctypes.Structure):
+                _fields_ = [
+                    ("biSize", wintypes.DWORD),
+                    ("biWidth", ctypes.c_long),
+                    ("biHeight", ctypes.c_long),
+                    ("biPlanes", wintypes.WORD),
+                    ("biBitCount", wintypes.WORD),
+                    ("biCompression", wintypes.DWORD),
+                    ("biSizeImage", wintypes.DWORD),
+                    ("biXPelsPerMeter", ctypes.c_long),
+                    ("biYPelsPerMeter", ctypes.c_long),
+                    ("biClrUsed", wintypes.DWORD),
+                    ("biClrImportant", wintypes.DWORD),
+                ]
+
+            header = _Header()
+            header.biSize = ctypes.sizeof(_Header)
+            header.biWidth = width
+            header.biHeight = -height
+            header.biPlanes = 1
+            header.biBitCount = 32
+            buffer = ctypes.create_string_buffer(width * height * 4)
+            gdi32.GetDIBits(mem_dc, bitmap, 0, height, buffer, ctypes.byref(header), 0)
+            result["image"] = Image.frombuffer(
+                "RGBA", (width, height), buffer, "raw", "BGRA", 0, 1
+            ).convert("RGB")
+        finally:
+            gdi32.DeleteObject(bitmap)
+            gdi32.DeleteDC(mem_dc)
+            user32.ReleaseDC(parent, window_dc)
+
+    done = threading.Event()
+
+    def wrapper() -> None:
+        try:
+            worker()
+        finally:
+            done.set()
+
+    root.after(0, wrapper)
+    done.wait(timeout=10.0)
+    return result["image"]
+
+
+if __name__ == "__main__":
+    # Поля хода — без окна; живая панель — со своим окном Tk.
+    test_clear_stages_zeroes_every_bar()
+    test_page_reports_empty_bars_after_clear()
+    test_other_state_change_clears_bars()
+    test_step_change_keeps_bars()
+    test_panel_during_transcribing()
+    print()
+    if FAILURES:
+        print(f"ПРОВАЛЕНО: {len(FAILURES)}")
+        for name in FAILURES:
+            print(f"  - {name}")
+        raise SystemExit(1)
+    print("Всё прошло.")

@@ -111,6 +111,10 @@ def main() -> int:
     print(f"       кусков {len(pieces)}")
 
     transcriber = Transcriber(model="v3_e2e_rnnt", cpu_threads=6, remove_fillers_enabled=True)
+    # Кусков у распознавания столько же, сколько их дал `_split`: с
+    # разбивкой по паузам куски собираются заново (см. `merge_pieces`), и
+    # прежняя нарезка тут не в счёт.
+    pieces = transcriber._split(audio)
     seen: list[tuple[int, int]] = []
     started = time.time()
     text = transcriber.transcribe(audio, on_progress=lambda d, t: seen.append((d, t)))

@@ -18,6 +18,8 @@ import json
 import urllib.error
 import urllib.request
 
+from dictation import pauses
+
 # Ответ модели вставляется вместо диктовки, поэтому он должен быть готовым
 # текстом без служебных украшений. Своё «не могу» модель тоже вернёт текстом,
 # и он попадёт в поле ввода — это заметно и правится одним нажатием.
@@ -93,30 +95,15 @@ def _headers(api_key: str) -> dict[str, str]:
     }
 
 
-def process_text(
+def _request(
     text: str,
     prompt: str,
-    api_key: str,
-    base_url: str = DEFAULT_BASE_URL,
-    model: str = DEFAULT_MODEL,
-    timeout_s: float = DEFAULT_TIMEOUT_S,
+    headers: dict[str, str],
+    base_url: str,
+    model: str,
+    timeout_s: float,
 ) -> tuple[str, str | None]:
-    """Прогнать текст через модель. Возвращает (текст, ошибка).
-
-    При ошибке первым элементом идёт исходный текст: вызывающий код вставляет
-    его без изменений и только показывает, что обработка не удалась.
-    """
-    if not text.strip():
-        return text, None
-    if not api_key.strip():
-        return text, "не задан ключ"
-    if not prompt.strip():
-        return text, "пустой промпт"
-    try:
-        headers = _headers(api_key)
-    except ValueError as exc:
-        return text, str(exc)
-
+    """Один запрос к сервису: текст ответа или причина отказа."""
     payload = {
         "model": model,
         "messages": [
@@ -148,6 +135,51 @@ def process_text(
     if not result:
         return text, "пустой ответ сервиса"
     return result, None
+
+
+def process_text(
+    text: str,
+    prompt: str,
+    api_key: str,
+    base_url: str = DEFAULT_BASE_URL,
+    model: str = DEFAULT_MODEL,
+    timeout_s: float = DEFAULT_TIMEOUT_S,
+) -> tuple[str, str | None]:
+    """Прогнать текст через модель. Возвращает (текст, ошибка).
+
+    При ошибке первым элементом идёт исходный текст: вызывающий код вставляет
+    его без изменений и только показывает, что обработка не удалась.
+
+    Разбивка на строки и абзацы (её ставит `pauses` по паузам в речи)
+    обрабатывается по частям: каждый абзац уходит в модель отдельно, и
+    между ними возвращаются те же переводы строк. Модель переписывает
+    текст и могла бы склеить абзацы — с отдельными запросами склеивать
+    нечего. Абзацев обычно один-три, так что запросов столько же.
+    """
+    if not text.strip():
+        return text, None
+    if not api_key.strip():
+        return text, "не задан ключ"
+    if not prompt.strip():
+        return text, "пустой промпт"
+    try:
+        headers = _headers(api_key)
+    except ValueError as exc:
+        return text, str(exc)
+
+    source = pauses.blocks(text)
+    if len(source) <= 1:
+        return _request(text, prompt, headers, base_url, model, timeout_s)
+
+    edited: list[str] = []
+    for block in source:
+        result, error = _request(block, prompt, headers, base_url, model, timeout_s)
+        if error is not None:
+            # Один абзац не прошёл — вставляем текст как распознан целиком:
+            # половина обработана, половина нет, читается хуже, чем никак.
+            return text, error
+        edited.append(result)
+    return pauses.rebuild(edited, text), None
 
 
 def check_connection(
