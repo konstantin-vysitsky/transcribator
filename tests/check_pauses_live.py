@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT))
 import numpy as np  # noqa: E402
 
 from dictation import config  # noqa: E402
-from dictation.chunking import defer_short_tail, split  # noqa: E402
+from dictation.chunking import merge_pieces, split  # noqa: E402
 from dictation.pauses import find_pauses  # noqa: E402
 from dictation.transcriber import Transcriber  # noqa: E402
 
@@ -47,7 +47,7 @@ def main() -> int:
         audio = read(path)
         pauses = [length for _a, _b, length in find_pauses(audio, SR)]
         old = split(audio, SR)
-        new = defer_short_tail(old, SR)
+        new = merge_pieces(old, SR)
         print(f"\n{path.name}: {len(audio) / SR:.1f} с; пауз {len(pauses)}")
         print(f"  нарезка без пауз: {len(old)} кусков {[round(len(p) / SR, 1) for p in old]}")
         print(f"  с паузами:       {len(new)} кусков {[round(len(p) / SR, 1) for p in new]}")

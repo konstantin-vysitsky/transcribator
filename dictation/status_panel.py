@@ -757,9 +757,10 @@ class _TkStatusPanel:
         # первого уровня; вход — долгое нажатие на ползунок «Обработка ИИ»
         # (см. `_on_mouse_down`).
         self._on_edit_prompt = on_edit_prompt
-        # Нажатие на ползунок ИИ, ещё не отпущенное: станет долгим — откроет
-        # окно промпта.
-        self._long_press: dict[str, float] | None = None
+        # Нажатие на ползунок ИИ и его долгая обязанность: короткое
+        # отпускание переключает обработку, долгое открывает окно промпта.
+        self._press: dict[str, object] | None = None
+        self._long_ready = False
 
         # `_ai_ready` — настроена ли обработка. Включённый ползунок при пустом
         # ключе выглядит как рабочий, а текст вставляется необработанным:
@@ -968,6 +969,9 @@ class _TkStatusPanel:
         window.bind("<ButtonRelease-1>", self._on_mouse_up, add="+")
         window.bind("<Motion>", self._on_motion, add="+")
         window.bind("<Leave>", lambda _e: self._set_hover(None), add="+")
+        # Esc — запасной вход в окно промпта: если отпускание мыши потерялось
+        # (окно перетащили, фокус ушёл), промпт всё равно можно открыть.
+        window.bind("<Escape>", self._on_escape, add="+")
         self._window = window
 
         # Стекло: окно показывается в долю своей плотности, и панель выходит
@@ -1832,21 +1836,9 @@ class _TkStatusPanel:
         if hit is None:
             self._on_drag_press(event)
             return
+        # Новое нажатие снимает прежнюю готовность открыть окно промпта.
+        self._long_ready = False
         now = time.monotonic()
-        # Долгое нажатие на ползунок «Обработка ИИ». Решение принимается
-        # здесь, на новом нажатии: стекло Tk не всегда отдаёт отпускание —
-        # человек нажимает второй раз, и окно промпта открывается. Нет
-        # второго нажатия — отпускание узнаёт `_on_release`.
-        pending = self._long_press
-        self._long_press = None
-        if pending is not None:
-            if time.monotonic() >= pending["until"] and self._on_edit_prompt is not None:
-                try:
-                    self._on_edit_prompt()
-                except Exception as error:  # noqa: BLE001 — окно не должно ронять панель
-                    _ui_line(f"окно промпта не открылось: {type(error).__name__}: {error}")
-                # Нажатие ушло на окно, а не на ползунок: ничего не переключаем.
-                return
         if hit == "stop":
             self._pressed_stop_until = now + 0.14
             self._request_render()
@@ -1858,25 +1850,69 @@ class _TkStatusPanel:
         elif hit == "auto":
             self._on_toggle_auto_enter()
         elif hit == "ai":
-            # Обычное нажатие — переключить обработку. Долгое (держать
-            # палец и не отпускать) — окно промпта: пункт «Промпт
-            # обработки…» убран из меню трея, а окно должно остаться
-            # доступным.
-            self._long_press = {"until": now + _LONG_PRESS_S}
-            self._on_toggle_ai()
+            # Нажали на ползунок ИИ, но ещё не отпустили. Что это было —
+            # решает отпускание: короткое нажатие переключает обработку,
+            # долгое открывает окно промпта. Так простое нажатие остаётся
+            # простым, а долгое не меняет режим заодно.
+            self._press = {
+                "at": now,
+                "deadline": now + _LONG_PRESS_S,
+                "at_pointer": True,
+            }
+            self._after(int(_LONG_PRESS_S * 1000), self._on_long_hold)
 
-    def _on_release(self, event: tk.Event) -> None:
-        """Отпускание кнопки мыши: конец перетаскивания и долгого нажатия."""
-        self._on_drag_release(event)
-        pending = self._long_press
-        # Только настоящий отпуск кнопки: движение с зажатой кнопкой тоже
-        # приходит зажатым и долгое нажатие не засчитывает.
-        if not _button_released(event):
-            return
-        self._long_press = None
+    def _on_long_hold(self) -> None:
+        """Палец задержался на ползунке ИИ — обещаем окно промпта.
+
+        Пока ползунок мигает от нажатия, человек видит: держишь — будет окно.
+        Окно откроется на отпускании, а если отпускание потерялось — на
+        следующем нажатии или на Esc.
+        """
+        pending = self._press
         if pending is None or self._on_edit_prompt is None:
             return
-        if time.monotonic() < pending["until"]:
+        if time.monotonic() < float(pending["deadline"]):
+            return
+        self._long_ready = True
+        self._after(0, self._request_render)
+
+    def _on_release(self, event: tk.Event) -> None:
+        """Отпускание кнопки мыши: конец перетаскивания и короткое нажатие."""
+        self._on_drag_release(event)
+        pending = self._press
+        if pending is None:
+            return
+        if not _button_released(event):
+            return
+        # Отпустили на ползунке или слева от него: промах вправо, в крестик
+        # и кнопки, коротким нажатием не считается.
+        try:
+            x = int(getattr(event, "x", 0))
+        except (TypeError, ValueError):
+            x = 0
+        still_on_slider = (
+            self._hit_ai is not None and x <= self._hit_ai[2]
+        ) or x < _PANEL_PAD_X
+        self._press = None
+        if self._long_ready:
+            # Держали долго: открываем окно и обработку не трогаем.
+            self._long_ready = False
+            self._after(0, self._request_render)
+            self._open_prompt()
+            return
+        if not still_on_slider:
+            return
+        # Короткое нажатие: переключить ИИ, как и раньше.
+        self._on_toggle_ai()
+
+    def _on_escape(self, _event: tk.Event) -> None:
+        """Esc: открыть окно промпта, когда отпускание мыши потерялось."""
+        self._press = None
+        self._long_ready = False
+        self._open_prompt()
+
+    def _open_prompt(self) -> None:
+        if self._on_edit_prompt is None:
             return
         try:
             self._on_edit_prompt()

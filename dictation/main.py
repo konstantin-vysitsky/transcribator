@@ -513,14 +513,15 @@ def main() -> None:
                 base_url=str(cfg.get("ai_base_url", ai.DEFAULT_BASE_URL)),
                 model=str(cfg.get("ai_model", ai.DEFAULT_MODEL)),
                 timeout_s=float(cfg.get("ai_timeout_s", ai.DEFAULT_TIMEOUT_S)),
+                should_stop=lambda: _ai_stopped(stream_cancel),
             )
             if tray_app is not None:
                 tray_app.finish_ai_stage(recovered=ai_error is None)
-            if ai_error is not None:
+            if ai_error is not None and ai_error != ai.CANCELLED:
                 log_line(project_root, f"обработка через ИИ не удалась: {ai_error}")
             if stream_cancel.is_set():
                 return
-            if not _ai_decision():
+            if ai_error == ai.CANCELLED or not _ai_decision():
                 # Выключили посреди запроса: вставляем распознанное, ответ
                 # модели больше не нужен. Ждать ничего не приходится — он уже
                 # пришёл или вовсе не придёт.
@@ -640,6 +641,14 @@ def main() -> None:
         if tray_app is not None:
             use_ai = tray_app.ai_enabled()
         return use_ai
+
+    def _ai_stopped(cancel: threading.Event) -> bool:
+        """Пора ли бросить очередь абзацев: выключили ИИ или отменили.
+
+        Спрашивается перед каждым запросом к модели: остаток очереди после
+        выключения не уходит, а идущий запрос ждём не дольше его таймаута.
+        """
+        return cancel.is_set() or not _ai_decision()
 
     def on_record_start() -> bool:
         nonlocal record_target_hwnd, cfg
@@ -867,12 +876,13 @@ def main() -> None:
                     base_url=str(cfg.get("ai_base_url", ai.DEFAULT_BASE_URL)),
                     model=str(cfg.get("ai_model", ai.DEFAULT_MODEL)),
                     timeout_s=float(cfg.get("ai_timeout_s", ai.DEFAULT_TIMEOUT_S)),
+                    should_stop=lambda: _ai_stopped(transcribe_cancel),
                 )
                 if tray_app is not None:
                     tray_app.finish_ai_stage(recovered=ai_error is None)
                 if transcribe_cancel.is_set():
                     return
-                if not _ai_decision():
+                if ai_error == ai.CANCELLED or not _ai_decision():
                     # Пока ждали ответ, обработку выключили на панели или в
                     # меню. Ждать нечего: вставляем то, что распознали, а
                     # сбой запроса человека уже не касается — он отменил
@@ -883,6 +893,17 @@ def main() -> None:
                         "вставляю распознанный текст",
                     )
                     print("Обработку выключили во время запроса: вставляю распознанное")
+                    text = raw_text
+                    ai_error = None
+                elif ai_error == ai.CANCELLED:
+                    # Пока шла очередь абзацев, обработку выключили или
+                    # нажали крестик: остаток очереди не уходит, вставляем
+                    # распознанное.
+                    log_line(
+                        project_root,
+                        "обработка через ИИ отменена на ходу: вставляю распознанный текст",
+                    )
+                    print("Обработку отменили: вставляю распознанное")
                     text = raw_text
                     ai_error = None
                 elif ai_error is not None:

@@ -17,8 +17,14 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 
 from dictation import pauses
+
+# Ошибка-признак: обработку отменили (выключили ИИ, нажали крестик) посреди
+# очереди абзацев. main.py по ней ставит распознанный текст и не принимает
+# её за сбой сервиса.
+CANCELLED = "отменено"
 
 # Ответ модели вставляется вместо диктовки, поэтому он должен быть готовым
 # текстом без служебных украшений. Своё «не могу» модель тоже вернёт текстом,
@@ -144,6 +150,7 @@ def process_text(
     base_url: str = DEFAULT_BASE_URL,
     model: str = DEFAULT_MODEL,
     timeout_s: float = DEFAULT_TIMEOUT_S,
+    should_stop: Callable[[], bool] | None = None,
 ) -> tuple[str, str | None]:
     """Прогнать текст через модель. Возвращает (текст, ошибка).
 
@@ -155,6 +162,11 @@ def process_text(
     между ними возвращаются те же переводы строк. Модель переписывает
     текст и могла бы склеить абзацы — с отдельными запросами склеивать
     нечего. Абзацев обычно один-три, так что запросов столько же.
+
+    `should_stop` спрашивается перед каждым абзацем: человек выключил
+    обработку или отменил диктовку — остаток очереди не уходит, и
+    возвращается распознанный текст с ошибкой `отменено`. Идущий запрос
+    не обрывается: он кончится сам не позже `timeout_s`.
     """
     if not text.strip():
         return text, None
@@ -173,6 +185,8 @@ def process_text(
 
     edited: list[str] = []
     for block in source:
+        if should_stop is not None and should_stop():
+            return text, CANCELLED
         result, error = _request(block, prompt, headers, base_url, model, timeout_s)
         if error is not None:
             # Один абзац не прошёл — вставляем текст как распознан целиком:

@@ -63,19 +63,15 @@ def _useful(text: str) -> bool:
 def _log_pauses(message: str) -> None:
     """Строка о паузах в журнал приложения (`dictation.log`).
 
-    Пишется через тот же журнал, что и остальное приложение: отдельного
-    журнала у модели нет, а без строки не видно, почему текст вышел одной
-    строкой там, где человек молчал.
+    Пишется тем же журналом, что и остальное приложение: отдельного журнала
+    у модели нет, а без строки не видно, почему текст вышел одной строкой там,
+    где человек молчал. Ошибку журнала не глотаем молча: причина ложится в
+    stderr приложения.
     """
-    try:
-        from dictation.main import log_line  # noqa: PLC0415
+    from dictation import config  # noqa: PLC0415
+    from dictation.main import log_line  # noqa: PLC0415
 
-        log_line(message)
-    except Exception:  # noqa: BLE001 — журнал не должен ронять распознавание
-        try:
-            print(message)
-        except Exception:  # noqa: BLE001
-            pass
+    log_line(config.CONFIG_PATH.parent, message)
 
 
 class Transcriber:

@@ -21,7 +21,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from dictation.status_panel import StatusPanel, _TkStatusPanel  # noqa: E402
+from dictation.status_panel import _LONG_PRESS_S, StatusPanel, _TkStatusPanel  # noqa: E402
 
 
 class _Panel(_TkStatusPanel):
@@ -162,56 +162,77 @@ def test_panel_during_transcribing() -> None:
         # Нажатие по ползунку ИИ, как живой клик: меняет состояние и уходит
         # наружу — main.py по нему решает, идёт ли текст через модель.
         clicks: list[bool] = []
-        original_notify = panel._notify_toggle_ai
 
         def notify(enabled: bool) -> None:
             clicks.append(enabled)
 
         panel._notify_toggle_ai = notify
-        try:
 
-            class _Event:
-                widget = panel._label
-                state = 0
+        class _Event:
+            widget = panel._label
+            state = 0
 
-                def __init__(self, hit) -> None:
-                    self.x = (hit[0] + hit[2]) // 2
-                    self.y = (hit[1] + hit[3]) // 2
-                    self.x_root = self.x
-                    self.y_root = self.y
+            def __init__(self, hit) -> None:
+                self.x = (hit[0] + hit[2]) // 2
+                self.y = (hit[1] + hit[3]) // 2
+                self.x_root = self.x
+                self.y_root = self.y
 
-            event = _Event(panel._hit_ai)
-            panel._on_mouse_down(event)
-            panel._on_release(event)
-            check(
-                "переключение ИИ во время распознавания сработало",
-                panel.ai_enabled() is True and clicks == [True],
-                (panel.ai_enabled(), clicks),
-            )
-            panel._on_mouse_down(event)
-            panel._on_release(event)
-            check(
-                "выключение ИИ во время распознавания сработало",
-                panel.ai_enabled() is False and clicks == [True, False],
-                (panel.ai_enabled(), clicks),
-            )
-        finally:
-            panel._notify_toggle_ai = original_notify
+        event = _Event(panel._hit_ai)
+        panel._on_mouse_down(event)
+        panel._on_release(event)
+        check(
+            "переключение ИИ во время распознавания сработало",
+            panel.ai_enabled() is True and clicks == [True],
+            (panel.ai_enabled(), clicks),
+        )
+        panel._on_mouse_down(event)
+        panel._on_release(event)
+        check(
+            "выключение ИИ во время распознавания сработало",
+            panel.ai_enabled() is False and clicks == [True, False],
+            (panel.ai_enabled(), clicks),
+        )
 
         # Долгое нажатие на тот же ползунок открывает окно промпта: это
-        # единственный вход в него, пункта «Промпт обработки…» в меню нет.
+        # один из входов в него, пункта «Промпт обработки…» в меню нет.
+        # Порядок настоящий: нажали, держим, отпустили.
         opened: list[bool] = []
         panel._on_edit_prompt = lambda: opened.append(True)
-        event = _Event(panel._hit_ai)
-        panel._on_mouse_down(event)
-        panel._long_press = {"until": time.monotonic() - 0.01}
-        panel._on_release(event)
+
+        def press_and_release(hold_s: float) -> None:
+            """Нажали, подержали, отпустили — всё событиями окна."""
+            event = _Event(panel._hit_ai)
+            panel._on_mouse_down(event)
+            # Ждём в потоке Tk: отложенная задача «держим ещё» должна
+            # отработать раньше отпускания, как в живом приложении. Плюс
+            # небольшой запас, чтобы панель успела решить это наверняка.
+            _ui_wait(root, hold_s + 0.15)
+            panel._on_release(event)
+
+        begin = len(clicks)
+        press_and_release(0.05)
+        check(
+            "короткое нажатие переключает ИИ",
+            len(clicks) == begin + 1 and opened == [],
+            (clicks[begin:], opened),
+        )
+        press_and_release(_LONG_PRESS_S + 0.3)
         check("долгое нажатие открывает окно промпта", opened == [True], opened)
-        opened.clear()
+        check(
+            "долгое нажатие ИИ не переключает",
+            len(clicks) == begin + 1,
+            clicks[begin:],
+        )
+        # Отпускание, которое потерялось: второе нажатие и отпускание не
+        # должны открыть окно, а Esc открывает его в любом случае.
         event = _Event(panel._hit_ai)
         panel._on_mouse_down(event)
         panel._on_release(event)
-        check("короткое нажатие окно не открывает", opened == [], opened)
+        check("после долгого окно не открывается повторно", opened == [True], opened)
+        opened.clear()
+        panel._on_escape(None)
+        check("Esc открывает окно промпта", opened == [True], opened)
 
         # Снимок: на нём видно, что подписи нет, «Готово» нет, полоса ИИ есть.
         picture = _window_image(window, root)
@@ -260,6 +281,28 @@ def test_panel_during_transcribing() -> None:
     finally:
         panel.stop()
         time.sleep(0.4)
+
+
+def _ui_wait(root, seconds: float) -> None:
+    """Ждать `seconds` и дать окну отработать свои отложенные задачи.
+
+    Спим в этом потоке и только потом зовём `update()`: отложенная задача
+    панели «держим ещё» стоит на 0,9 с, и если спать прямо в потоке окна,
+    `after` не отработает до нашего пробуждения. `update` же и выполняет
+    накопившиеся задачи, и обновляет рисунок — в живом приложении его зовёт
+    цикл окна сам.
+    """
+    time.sleep(seconds)
+    done = threading.Event()
+
+    def worker() -> None:
+        try:
+            root.update()
+        finally:
+            done.set()
+
+    root.after(0, worker)
+    done.wait(timeout=5.0)
 
 
 def _window_image(window, root):

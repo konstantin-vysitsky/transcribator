@@ -191,6 +191,89 @@ def test_kept_after_ai() -> None:
     check("один абзац — один запрос", len(requests) == 1, requests)
 
 
+def test_join_with_empty_piece() -> None:
+    """Пустой кусок не съедает абзац и не превращает строку в абзац."""
+    print("пустой кусок между текстами:")
+    cases = [
+        (["a", "", "b"], ["\n", "\n\n"], "a\n\nb", "абзац после пустого куска остался"),
+        (["a", "", "b"], ["\n\n", "\n"], "a\n\nb", "абзац до пустого куска остался"),
+        (["a", "b"], ["\n\n"], "a\n\nb", "пустых нет — как было"),
+        (["a", "", "", "b"], ["\n", "\n\n", "\n"], "a\n\nb", "два пустых куска — самый сильный разделитель"),
+        (["", "b"], ["\n\n"], "b", "пустой в начале не даёт перевода"),
+        (["a", ""], ["\n"], "a", "пустой в конце не даёт перевода"),
+    ]
+    for parts, seps, expected, name in cases:
+        got = join_parts(parts, seps)
+        print(f"       {parts} + {seps} → {got!r}")
+        check(name, got == expected, repr(got))
+
+
+def test_journal_line() -> None:
+    """Строка о паузах на стыках кусков попадает в журнал приложения."""
+    print("строка о паузах в журнале:")
+    tmp = tempfile.TemporaryDirectory()
+    original_path = config.CONFIG_PATH
+    original_local = config.LOCAL_CONFIG_PATH
+    from dictation import transcriber as transcriber_module
+
+    try:
+        config.CONFIG_PATH = Path(tmp.name) / "config.json"
+        config.LOCAL_CONFIG_PATH = Path(tmp.name) / "config.local.json"
+        journal = Path(tmp.name) / "dictation.log"
+        if journal.exists():
+            journal.unlink()
+        transcriber_module._log_pauses("паузы на стыках кусков (проверка): 30.0 с — пауза 4.5 с")
+        text = journal.read_text(encoding="utf-8") if journal.exists() else ""
+        print(f"       журнал: {text.strip()[:100]!r}")
+        check("журнал появился", journal.exists(), str(journal))
+        check("в журнале есть строка о паузах", "паузы на стыках кусков" in text, text[:200])
+        check("в строке есть значение паузы", "4.5 с" in text, text[:200])
+    finally:
+        config.CONFIG_PATH = original_path
+        config.LOCAL_CONFIG_PATH = original_local
+        tmp.cleanup()
+
+
+def test_ai_queue_stops() -> None:
+    """Выключили ИИ — остаток очереди абзацев не уходит в модель."""
+    print("очередь абзацев встаёт по выключению:")
+    recognized = "Первый абзац.\n\nВторой абзац.\n\nТретий абзац."
+    requests: list[str] = []
+    stopped = {"value": False}
+
+    def fake_request(text, _prompt, _headers, _base_url, _model, _timeout):
+        requests.append(text)
+        stopped["value"] = True
+        return "переписано: " + " ".join(text.split()), None
+
+    original = ai._request
+    ai._request = fake_request
+    try:
+        result, error = ai.process_text(
+            recognized, "промпт", "key-4", should_stop=lambda: stopped["value"]
+        )
+    finally:
+        ai._request = original
+    print(f"       запросов: {len(requests)}, ошибка: {error!r}")
+    check("в модель ушёл один абзац, не три", len(requests) == 1, requests)
+    check("наружу сказано «отменено»", error == ai.CANCELLED, error)
+    check("вставлять будут распознанный текст", result == recognized, repr(result[:60]))
+
+    # ИИ выключен ещё до первого абзаца — запросов нет вовсе.
+    requests.clear()
+    stopped["value"] = True
+    original = ai._request
+    ai._request = fake_request
+    try:
+        result, error = ai.process_text(
+            recognized, "промпт", "key-5", should_stop=lambda: stopped["value"]
+        )
+    finally:
+        ai._request = original
+    check("выключенный ИИ не делает запросов", requests == [], requests)
+    check("и отдаёт распознанное", result == recognized and error == ai.CANCELLED, (result, error))
+
+
 def test_config_thresholds() -> None:
     """Пороги живут в config.json с разумными умолчаниями."""
     print("пороги в настройках:")
@@ -223,6 +306,9 @@ def main() -> int:
     test_text_by_pauses()
     test_insert_keeps_lines()
     test_kept_after_ai()
+    test_join_with_empty_piece()
+    test_journal_line()
+    test_ai_queue_stops()
     test_config_thresholds()
     print()
     if FAILURES:

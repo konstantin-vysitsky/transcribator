@@ -55,8 +55,8 @@ CASES = [
     (
         "переключатель ИИ на ходу не срабатывает",
         "dictation/status_panel.py",
-        "            self._long_press = {\"until\": now + _LONG_PRESS_S}\n            self._on_toggle_ai()",
-        "            self._long_press = {\"until\": now + _LONG_PRESS_S}",
+        "        # Короткое нажатие: переключить ИИ, как и раньше.\n        self._on_toggle_ai()",
+        "        # Короткое нажатие: переключить ИИ, как и раньше.\n        return",
         "test_status_panel.py",
     ),
     (
@@ -85,6 +85,48 @@ CASES = [
         "                \"Промпт\",\n"
         "                pystray.Menu(\n                    pystray.MenuItem(\n                        \"Включена\",",
         "check_wiring.py",
+    ),
+    (
+        "журнал пауз не пишется",
+        "dictation/transcriber.py",
+        "    log_line(config.CONFIG_PATH.parent, message)",
+        "    _ = (config.CONFIG_PATH, message)",
+        "check_pauses.py",
+    ),
+    (
+        "журнал пауз зовётся без каталога проекта",
+        "dictation/transcriber.py",
+        "    log_line(config.CONFIG_PATH.parent, message)",
+        "    log_line(message)",
+        "check_pauses.py",
+    ),
+    (
+        "очередь абзацев не слушает выключение ИИ",
+        "dictation/ai.py",
+        "        if should_stop is not None and should_stop():",
+        "        if False:",
+        "check_pauses.py",
+    ),
+    (
+        "пустой кусок съедает разделитель",
+        "dictation/pauses.py",
+        "            if len(sep) > len(pending):\n                pending = sep\n            continue",
+        "            continue",
+        "check_pauses.py",
+    ),
+    (
+        "долгое нажатие переключает ИИ",
+        "dictation/status_panel.py",
+        "    def _on_long_hold(self) -> None:",
+        "    def _on_long_hold(self) -> None:\n        self._on_toggle_ai()",
+        "test_status_panel.py",
+    ),
+    (
+        "долгое нажатие не открывает окно",
+        "dictation/status_panel.py",
+        "        self._long_ready = True\n        self._after(0, self._request_render)",
+        "        self._long_ready = False",
+        "test_status_panel.py",
     ),
 ]
 
