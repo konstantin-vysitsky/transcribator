@@ -180,7 +180,10 @@ def test_status_panel() -> None:
         height = window.winfo_height()
         print(f"       размер окна панели: {width}x{height}")
         check("ширина разумная", 200 < width < 600, str(width))
-        check("высота разумная", 100 < height < 400, str(height))
+        # Нижняя граница — по самой панели: строка состояния, черта и ползунок
+        # «Обработка ИИ» на всю ширину в 84 точки не влезают, а выше 400 окно
+        # не должно расти ни в каком состоянии.
+        check("высота разумная", 84 < height < 400, str(height))
 
     state = panel.page_state()
     check("состояние говорит про запись", state["activity"] == "recording", repr(state["activity"]))

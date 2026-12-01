@@ -134,7 +134,9 @@ def test_panel_during_transcribing() -> None:
 
         check("«Готово» на время распознавания убрано", panel._hit_stop is None, panel._hit_stop)
         check("переключатель ИИ остался виден", panel._hit_ai is not None, panel._hit_ai)
-        check("переключатель ИИ занял нижнюю полосу", panel._bottom_ai_only)
+        # Ползунок — плашка на всю ширину и в нижней полосе панели, как и при
+        # записи. Отдельной «полосы на всю ширину» у него больше нет: признак
+        # `_bottom_ai_only` был от прежнего расклада с двумя ползунками.
         check("ползунка автоотправки на панели нет", panel._hit_auto is None)
         # Крестик: правый край, в 16 точках от края, 32 точки шириной.
         box = panel._hit_ai
@@ -152,13 +154,14 @@ def test_panel_during_transcribing() -> None:
             panel._hit_abort,
         )
         check(
-            "ИИ и крестик в разных строках",
+            # Крестик ходит по строке целиком, ползунок — ниже неё: по
+            # вертикали они не смешиваются.
+            "ИИ ниже крестика",
             box is not None
             and panel._hit_abort is not None
             and panel._hit_abort[3] <= box[1],
             (box, panel._hit_abort),
         )
-
         # Нажатие по ползунку ИИ, как живой клик: меняет состояние и уходит
         # наружу — main.py по нему решает, идёт ли текст через модель.
         clicks: list[bool] = []
@@ -363,7 +366,7 @@ def test_panel_during_transcribing() -> None:
         time.sleep(0.4)
         check("на записи «Готово» снова есть", panel._hit_stop is not None)
         check("на записи автоотправки нет", panel._hit_auto is None)
-        check("на записи ИИ остался половинкой", not panel._bottom_ai_only)
+        check("на записи ИИ снова на всю ширину", not panel._bottom_ai_only)
     finally:
         panel.stop()
         time.sleep(0.4)

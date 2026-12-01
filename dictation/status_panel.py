@@ -225,13 +225,19 @@ _PANEL_PAD_X = 16
 _PANEL_PAD_Y = 14
 _CONTENT_W = 364
 _RADIUS = 0           # края прямые: скругления у панели нет
-_STATUS_ROW_H = 34
+_STATUS_ROW_H = 46
+# Строка состояния делится надвое: сверху полоса хода, снизу подпись. Высота
+# нижней половины — по букве мелкой подписи с запасом: в неё должна влезть
+# самая высокая буква. Промежуток между строками отдельный: подпись не
+# подходит к полосе вплотную, иначе буквы с заглавной «р» задевают её.
+_STATUS_TAIL_H = 11
+_STATUS_GAP = 1
 _DONE_W = 64
 _DONE_H = 32
 _ABORT = 32
 _DOT_SLOT = 20
 _DOT = 10
-_SWITCH_H = 34
+_SWITCH_H = 32
 _SWITCH_PAD_R = 12
 _TRACK_W = 44
 _TRACK_H = 24
@@ -240,7 +246,7 @@ _TRACK_PAD = 3
 _GAP = 8
 _SWITCH_ROW_TOP = 12
 _DIVIDER_GAP_TOP = 10
-_DIVIDER_GAP_BOTTOM = 12
+_DIVIDER_GAP_BOTTOM = 30
 _MARGIN_X = 16
 _MARGIN_Y = 48
 _DRAG_BORDER = 3
@@ -252,6 +258,12 @@ _RENDER_DELAY_MS = 8  # наведение и нажатие: рисунок с�
 _PULSE_MS = 33
 _PULSE_PEAK_MS = 120
 _PULSE_BEAT_S = 1.1
+# Частое мерцание кружка записи: раз в столько-то секунд по таймеру, плавно
+# от полной яркости к тише и обратно. От прихода данных оно не зависит.
+_BLINK_HZ = 2.0
+# Насколько мерцание гасит кружок: тише всего — на четверть от яркости.
+# Не в ноль: кружок видно всегда, но видно и то, что он живёт.
+_BLINK_FADE = 0.72
 # Полоса хода работы: заливка подходит к новой доле за _EASE_MS, а пока
 # идёт обработка, по ней бежит светлая волна — движение видно даже когда
 # доля не меняется (модель думает, а время не идёт).
@@ -331,13 +343,27 @@ class _Fonts:
     tiny: tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, int]
 
 
+# Шрифты по имени файла и размеру: каждый читается с диска и тонко
+# настраивается заново, а это заметная доля работы над каждым кадром. Запас
+# один на весь процесс — шрифт в нём не меняется, его только используют.
+_FONT_CACHE: dict[tuple[str, int], ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
+
+
 def _load_font(paths: tuple[str, ...], size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    key = (paths[0], int(size))
+    stored = _FONT_CACHE.get(key)
+    if stored is not None:
+        return stored
     for path in paths:
         try:
-            return ImageFont.truetype(path, size)
+            font = ImageFont.truetype(path, size)
+            _FONT_CACHE[key] = font
+            return font
         except OSError:
             continue
-    return ImageFont.load_default()
+    font = ImageFont.load_default()
+    _FONT_CACHE[key] = font
+    return font
 
 
 # Весь текст панели крупнее макета на пятую часть: мелкие подписи на
@@ -649,6 +675,34 @@ class _GlassWindow:
         return True
 
 
+def _screen_size() -> tuple[int, int]:
+    """Размер экрана в точках окна.
+
+    Tk считает дюйм в 72 точки, а Windows — в 96, поэтому `winfo_screenwidth`
+    на масштабе 200% отдаёт вдвое больше настоящего. При настоящем дюйме
+    экрана отсюда выходит ровно число точек, в которых Tk держит окно: так
+    место панели считается в тех же единицах, что и её размер.
+    """
+    if sys.platform != "win32":
+        return (0, 0)
+    try:
+        user32 = ctypes.windll.user32
+        # Windows смотрит на процесс: окна Tk уже знают о масштабе экрана.
+        return (int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1)))
+    except Exception:  # noqa: BLE001
+        return (0, 0)
+
+
+def _screen_width(root: tk.Misc) -> int:
+    width = _screen_size()[0]
+    return width or int(root.winfo_screenwidth())
+
+
+def _screen_height(root: tk.Misc) -> int:
+    height = _screen_size()[1]
+    return height or int(root.winfo_screenheight())
+
+
 def _hide_from_taskbar(window: tk.Misc) -> None:
     """Отметить окно Tk служебным: Windows не покажет его на панели задач.
 
@@ -733,6 +787,8 @@ class _TkStatusPanel:
         self._window: tk.Toplevel | None = None
         self._label: tk.Label | None = None
         self._photo: ImageTk.PhotoImage | None = None
+        # Тот самый кадр, что стоит в окне: для снимков панели в проверках.
+        self._frame_image: Image.Image | None = None
         self._image: Image.Image | None = None
         self._glass = _GlassWindow()
 
@@ -806,6 +862,24 @@ class _TkStatusPanel:
         self._pulse_started = 0.0
         self._render_job: str | None = None
         self._pulse_job: str | None = None
+        # Сколько кадров мигания прошло. Растёт сам, по таймеру: по нему видно,
+        # идёт ли мигание, даже когда на панель не приходит ни одной вести.
+        self._pulse_frames = 0
+        # Сколько раз кружок записи нарисован: по счётчику видно, что мерцание
+        # идёт кадр за кадром, а не держится одним кадром от вести к вести.
+        self._draw_count = 0
+        # Идёт ли сейчас рисунок панели: второй рисунок поверх первого не
+        # начинается (см. `_render`).
+        self._rendering = False
+        # Куда легли подписи этого кадра и место кружка записи: по ним
+        # проверки вёрстки ищут наезды и выходы за окно.
+        self._texts: list[tuple[str, tuple[int, int, int, int]]] = []
+        self._dot_box: tuple[int, int, int, int] | None = None
+        # Подпись хода, какая ляжет на этот рисунок: строка, место и цвет.
+        self._caption_text = ""
+        self._caption_at = (0, 0)
+        self._caption_color = "#ffffff"
+        self._caption_room = (0, 0)
         self._tween_job: str | None = None
         self._bitmap_anim_job: str | None = None
         self._bitmap_anim_until = 0.0
@@ -820,6 +894,9 @@ class _TkStatusPanel:
         # Окно панели: стоит ли оно на экране. Чередование ступеней и доли
         # распознавания не должны переставлять окно.
         self._window_shown = False
+        # Где окно стоит: (x, y, ширина, высота). По этому месту проверки
+        # смотрят, не ушёл ли нижний край под панель задач.
+        self._shown_box: tuple[int, int, int, int] | None = None
 
         self._skip_auto_enter = threading.Event()
         # `_alive` гаснет при остановке: после выхода из цикла окна очередь
@@ -950,7 +1027,11 @@ class _TkStatusPanel:
 
     # --- построение окна ----------------------------------------------------
 
-    def _run(self) -> None:
+    def _run(self, *, started_from_main: bool = False) -> None:
+        return self._build_window(started_from_main=started_from_main)
+
+    def _build_window(self, *, started_from_main: bool = False,
+                      entered_by_owner: bool = False) -> None:
         root = tk.Tk()
         root.withdraw()
         _hide_from_taskbar(root)
@@ -1003,7 +1084,27 @@ class _TkStatusPanel:
         как поломка всего приложения, хотя диктовка без панели работает.
         Поэтому причина уходит одной строкой в журнал, а панель, которая не
         поднялась, отвечает на все запросы как пустая.
+
+        Но только если этот поток — главный. Окно Tk, заведённое рабочим
+        потоком, на части машин не живёт вовсе: Tk отвечает
+        «Calling Tcl from different apartment». Тогда панель строится здесь
+        же, в главном потоке, и у окна нет цикла: панель показывает и
+        прячется по вестям, а очередь задач Tk доводится своим `update`.
+        Так панель не пропадает совсем; без языка событий Tk (косые черты,
+        наведение) она берёт меньше, но видно и жмётся всё.
         """
+        main = threading.main_thread().ident
+        if threading.get_ident() == main:
+            try:
+                self._run(started_from_main=True)
+            except Exception as error:  # noqa: BLE001
+                _ui_line(f"панель не поднялась: {type(error).__name__}: {error}")
+            finally:
+                self._ready.set()
+                # Без цикла окна на этом потоке может остаться само окно панели:
+                # оно теперь живёт до конца запуска, как и при цикле.
+                self._alive = False
+            return
         try:
             self._run()
         except Exception as error:  # noqa: BLE001
@@ -1015,11 +1116,18 @@ class _TkStatusPanel:
     # --- рисование ----------------------------------------------------------
 
     def _layout(self) -> dict[str, int]:
-        """Высоты строк панели в точках экрана.
+        """Высоты строк панели в точках экрана. Высота у всех состояний одна.
 
         Нижняя полоса с ползунками есть и при записи, и на ходу работы:
         там остаётся «Обработка ИИ», которым человек решает на ходу, идёт
         ли текст через модель. «Автоотправки» на панели нет.
+
+        Размер окна по состоянию записи не меняется. Окно прижато к правому
+        нижнему углу, и от смены высоты оно уезжало вниз за панель задач:
+        переключатель снизу обрезался. Поэтому место под строку состояния,
+        черту и нижнюю полосу держат все состояния сразу, а что меняется —
+        только содержимое выше: строка состояния с полосой хода у распознавания
+        на месте строки «Запись — говорите». Вверх место не выходит, вниз тоже.
         """
         pad_x = self._spec(_PANEL_PAD_X)
         pad_y = self._spec(_PANEL_PAD_Y)
@@ -1034,62 +1142,67 @@ class _TkStatusPanel:
             "status_top": pad_y,
             "body_top": y,
         }
-        if self._state in ("transcribing", "processing"):
-            # Ход работы виден полосами, а снизу — переключатель ИИ. Черты
-            # под ним нет: она нужна только когда под ней ничего нет.
-            clear = self._spec(_STAGE_CLEAR)
-            bar_h = self._spec(_BAR_H)
-            gap = self._spec(2)
-            out["stage1_top"] = y + clear
-            out["stage2_top"] = out["stage1_top"] + bar_h + gap
-            out["bar_h"] = bar_h
-            out["progress_top"] = out["stage1_top"]
-            out["progress_h"] = bar_h
-            lowest = out["stage2_top"] if self._show_stage2() else out["stage1_top"]
-            out["detail_top"] = lowest + bar_h + self._spec(10)
-            out["detail_h"] = self._spec(16) if self._detail else 0
-            body_bottom = out["detail_top"] + out["detail_h"]
-            divider_y = body_bottom + self._spec(_DIVIDER_GAP_TOP)
-            out["divider_y"] = divider_y
-            out["switch_top"] = divider_y + self._spec(_DIVIDER_GAP_BOTTOM)
-            out["switch_h"] = self._spec(_SWITCH_H)
-            bottom = out["switch_top"] + out["switch_h"]
-            out["live_top"] = bottom
-            out["live_lines"] = 0
-            out["bottom"] = bottom + pad_y
-        elif self._state == "recording":
-            divider_y = y + self._spec(_DIVIDER_GAP_TOP + _DIVIDER_GAP_BOTTOM)
-            out["divider_y"] = divider_y
-            out["switch_top"] = divider_y + self._spec(_DIVIDER_GAP_BOTTOM)
-            out["switch_h"] = self._spec(_SWITCH_H)
-            bottom = out["switch_top"] + out["switch_h"]
-            # Строки под текст на панели больше нет: панель — только
-            # управление, а диктовка пишется в окно, где стоит курсор.
-            out["live_top"] = bottom
-            out["live_lines"] = 0
-            out["bottom"] = bottom + pad_y
-        else:
-            # Под чертой в этих состояниях пусто, поэтому и черты нет: без
-            # двух промежутков, которыми она отбивалась от строк, окно ниже.
-            # Ступени хода друг под другом. Ступень обработки заводится, только
-            # когда она показана: выключенная обработка молчит совсем, и окно
-            # не держит под неё пустоту.
-            clear = self._spec(_STAGE_CLEAR)
-            bar_h = self._spec(_BAR_H)
-            gap = self._spec(2)
-            out["stage1_top"] = y + clear
-            out["stage2_top"] = out["stage1_top"] + bar_h + gap
-            out["bar_h"] = bar_h
-            out["progress_top"] = out["stage1_top"]
-            out["progress_h"] = bar_h
-            lowest = out["stage2_top"] if self._show_stage2() else out["stage1_top"]
-            out["detail_top"] = lowest + bar_h + self._spec(10)
-            out["detail_h"] = self._spec(16) if self._detail else 0
-            bottom = out["detail_top"] + out["detail_h"]
-            # Текста на панели нет и в этом состоянии: только управление.
-            out["live_top"] = bottom
-            out["live_lines"] = 0
-            out["bottom"] = bottom + pad_y
+        # Середина строки состояния: «Запись — говорите», «Готово» и крестик
+        # стоят по ней и не съезжают при смене состояния.
+        status_cy = out["status_top"] + status_h // 2
+        out["status_cy"] = status_cy
+        out["bar_h"] = self._spec(_BAR_H)
+        # Полоса хода и подпись под ней — две отдельные строки с отступом, а
+        # не одна поверх другой. Раньше подпись начиналась через две точки
+        # после середины строки, а середина полосы рисовалась по всей строке:
+        # буквы подписи наезжали на полосу, и подпись читалась одной кучей.
+        #
+        # Строка состояния делится надвое. Верхняя половина — полоса вместе
+        # с местом под мягкое пятно у её конца (оно не должно срезаться), в
+        # ней же стоит кнопка «Готово»: её высота ровно такая, сколько тут
+        # места. Нижняя половина — подпись «распознаю… 12 сек · ~8 осталось»:
+        # одна строка, по буквам закрашивается, когда время идёт. Подпись
+        # отбита от полосы отступом в три точки, поэтому ни одна буква её не
+        # задевает. Место под всё это держит строка состояния в любом
+        # состоянии, так что высота окна от состояния не меняется.
+        clear = self._spec(_STAGE_CLEAR)
+        gap = self._spec(_STATUS_GAP)
+        bar_zone = status_h - self._spec(_STATUS_TAIL_H) - gap
+        # Полоса стоит посреди своей половины вместе с запасом под мягкое пятно:
+        # над ней и под ней по столько же точки.
+        out["bar_top"] = out["status_top"] + max(0, (bar_zone - clear - out["bar_h"]) // 2)
+        out["progress_top"] = out["bar_top"]
+        out["progress_h"] = out["bar_h"]
+        out["detail_top"] = out["status_top"] + bar_zone + gap
+        out["detail_h"] = self._spec(_STATUS_TAIL_H)
+        # Вторая ступень у распознавания не нужна: подпись под полосой говорит
+        # про обработку ИИ, и ей хватает этой же строки. В простое её место
+        # тоже не нужно: там ничего не идёт.
+        out["stage1_top"] = out["progress_top"]
+        out["stage2_top"] = out["progress_top"]
+        # Нижняя полоса: черта и под ней ползунок на всю ширину панели. Так
+        # было до появления второго ползунка и так осталось после его ухода:
+        # «Обработка ИИ» — одна плашка шириной в панель, а не её половинка.
+        #
+        # Черта над ползунком — только при записи: там она и стояла всегда,
+        # отделяя строку состояния от управления. На распознавании вместо неё
+        # обычный отступ, как поля панели слева и справа.
+        # Запас под черту с её промежутками держит одинаковое место в обоих
+        # состояниях, поэтому нижний край ползунка стоит на одном месте.
+        divider_zone = self._spec(_DIVIDER_GAP_TOP + _DIVIDER_GAP_BOTTOM)
+        # Ползунок посреди запаса, который под черту оставлен: его нижний край
+        # стоит на одном месте в любом состоянии. Запас бывает и меньше
+        # ползунка — тогда ползунок просто занимает его целиком, а не съезжает
+        # на строку состояния выше.
+        pad = max(0, (divider_zone - self._spec(_SWITCH_H)) // 2)
+        out["divider_on"] = 1 if self._state == "recording" else 0
+        out["divider_y"] = y + self._spec(_DIVIDER_GAP_TOP)
+        # Подпись хода кончается там, где начинается ползунок: у них разные
+        # буквы, и пересекаться им незачем.
+        out["detail_bottom"] = y + pad
+        out["switch_top"] = y + pad
+        out["switch_h"] = self._spec(_SWITCH_H)
+        bottom = y + divider_zone
+        # Строки под текст на панели больше нет: панель — только
+        # управление, а диктовка пишется в окно, где стоит курсор.
+        out["live_top"] = bottom
+        out["live_lines"] = 0
+        out["bottom"] = bottom + pad_y
         return out
 
     def _show_stage2(self) -> bool:
@@ -1111,10 +1224,18 @@ class _TkStatusPanel:
         """
         if self._root is None or self._label is None:
             return
+        # Один рисунок за раз: кружок заводит кадр тем же `_render`, и в
+        # живом процессе с `update`, и сам себе — без этого рисунки влезают
+        # друг в друга, и панель идёт кадр за кадром, пока очередь не кончится.
+        if self._rendering:
+            return
+        self._rendering = True
         try:
             self._render_inner()
         except (tk.TclError, RuntimeError):
             return
+        finally:
+            self._rendering = False
 
     def _render_inner(self) -> None:
         pal = self._palette
@@ -1123,32 +1244,266 @@ class _TkStatusPanel:
         w = self._spec(_PANEL_W)
         h = lay["bottom"]
         self._size = (w, h)
+        # Подписи этого кадра: где каждая легла. Список собирается заново на
+        # каждом рисунке, поэтому в нём нет ни одной чужой или прошлой.
+        self._texts = []
+        # Подпись хода на этот рисунок ставит `_draw_status_progress`, а пишет
+        # её `_caption_frame` в строках подвала. Пока её не поставили, строки
+        # подвала пусты.
+        self._caption_text = ""
 
         # Сглаживание рисунка. При смене вида и темы окно не перерисовывается
         # каждый кадр, а мигание точки — кадр за кадром, поэтому крупный
         # рисунок берём для неподвижных кадров и полегче — для анимации.
         ss = _SUPERSAMPLE
-        if self._state != "recording" or not self._pulse_job:
-            ss = min(_SUPERSAMPLE_MAX, ss + 1)
         self._ss = ss
-        self._fonts = _fonts(self._scale, ss)
+        # Подписи не меняются от кадра к кадру, а собирание шрифтов — это
+        # чтение файлов с диска. Поэтому шрифты берутся заново, только когда
+        # меняются системный масштаб или увеличение рисунка.
+        font_key = (self._scale, ss)
+        if getattr(self, "_font_key", None) != font_key:
+            self._fonts = _fonts(self._scale, ss)
+            self._font_key = font_key
+        fonts = self._fonts
 
         # Рисунок с прозрачностью: корпус сам решает, сколько сквозь него видно.
         # Без стекла та же картинка сплющивается в плотную: см. ниже.
-        img = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
+        img = self._body_image(w, h, ss)
+        img = img.copy()
         d = ImageDraw.Draw(img)
+        border = str(pal["border"])
+
+        # Корпус: фон, рамка и свет сверху. Готовый корпус лежит в запасе
+        # (`_body_image`): он один и тот же на каждом кадре мигания, и
+        # заново его рисовать ни к чему.
+        if self._style == "smoke":
+            # Кромка идёт по высоте корпуса. Края у корпуса прямые, и полоса
+            # стоит прямой: скруглять её было бы не по чему.
+            top = lay["pad_y"]
+            bottom = h - lay["pad_y"]
+            bar_w = max(2, self._spec(3))
+            mid = (top + bottom) // 2
+            self._accent_bar(d, (0, top, bar_w, mid), str(pal["accent_left"]),
+                             top_round=False, bottom_round=False)
+            self._accent_bar(d, (0, mid, bar_w, bottom), str(pal["accent_right"]),
+                             top_round=False, bottom_round=False)
+
+        # Разделитель между строками и ползунком.
+        if lay.get("divider_on"):
+            d.line((lay["pad_x"] * ss, lay["divider_y"] * ss,
+                    (w - lay["pad_x"]) * ss, lay["divider_y"] * ss),
+                   fill=_rgba(border, 0.55), width=ss)
+
+        s = ss
+        px = lay["pad_x"]
+
+        # Строка состояния: у записи — кружок и «Запись — говорите», у
+        # распознавания на её месте — полоса хода с подписью. Место одно и то
+        # же, поэтому окно не меняет высоту и не переставляется.
+        cx = px
+        cy = lay["status_cy"]
+        self._dot_box = None
+        if self._state == "recording":
+            # Кружок записи рисуется прямо на рисунке, в центре строки, где и
+            # подпись: центру строки подчиняются все окружности кружка.
+            slot = self._spec(_DOT_SLOT)
+            self._dot_box = self._draw_dot(d, px + slot // 2, cy)
+            cx = px + slot + self._spec(4)
+        # «Готово» стоит в верхней половине строки, там же, где полоса хода:
+        # обе занимают одну и ту же строку по высоте. Крестик — по середине
+        # всей строки.
+        done_cy = lay["progress_top"] + lay["progress_h"] // 2
+        done_h = min(self._spec(_DONE_H), lay["progress_h"] + 2 * self._spec(_STAGE_CLEAR))
+        title = "Запись — говорите" if self._state == "recording" else ""
+        if title:
+            self._text(d, cx * s, done_cy * s, title, fonts.title, str(pal["title"]), "lm")
+
+        # Кнопки справа: крестик у края, «Готово» у него. Обе стоят в верхней
+        # половине строки, где полоса: так крестик не заходит на подпись под
+        # полосой и не спорит с ползунком, который ниже.
+        ax = w - px - self._spec(_ABORT)
+        self._hit_abort = (ax, done_cy - self._spec(_ABORT) // 2, ax + self._spec(_ABORT),
+                           done_cy + self._spec(_ABORT) // 2)
+        active = self._hover_abort or time.monotonic() < self._pressed_abort_until
+        bg_a, fg_a, br_a = self._abort_colors(active)
+        self._button(d, self._hit_abort, bg_a, fg_a, br_a, self._spec(8))
+        self._text(d, (ax + self._spec(_ABORT) // 2) * s, done_cy * s, self._icon, fonts.icon,
+                   fg_a, "mm")
+
+        # Ход работы: полоса на месте строки, под ней подпись «распознаю…».
+        if self._state in ("transcribing", "processing"):
+            # Полоса кончается там же, где при записи начиналось «Готово»:
+            # одинаковый отступ справа и в обоих состояниях одно место.
+            right = ax - self._spec(_GAP) - self._spec(_DONE_W)
+            self._draw_status_progress(
+                d, lay, px, right,
+                lay["progress_top"], lay["progress_h"],
+                lay["detail_top"],
+            )
+
+        if self._state == "recording":
+            dx = ax - self._spec(_GAP) - self._spec(_DONE_W)
+            self._hit_stop = (dx, done_cy - done_h // 2, dx + self._spec(_DONE_W),
+                              done_cy + done_h // 2)
+            active = self._hover_stop or time.monotonic() < self._pressed_stop_until
+            fill, fg, br, shadow = self._stop_colors(active)
+            self._button(d, self._hit_stop, fill, fg, br, self._spec(8), shadow, glow=self._light())
+            self._text(d, (dx + self._spec(_DONE_W) // 2) * s, done_cy * s, "Готово",
+                       fonts.body, fg, "mm")
+        else:
+            # Пока идёт распознавание и обработка, «Готово» нет: закончить
+            # нечего, остаётся крестик — им работу отменяют.
+            self._hit_stop = None
+
+        # Ползунок внизу — «Обработка ИИ» — на месте в любом состоянии, когда
+        # панель видна. При записи он ровно такой же, как был всегда: во всю
+        # ширину панели, 34 точки высотой, тот же ползунок и та же надпись.
+        # Второго ползунка «Автоотправки» на панели нет: его просили убрать, и
+        # плашка одна на всю ширину, а не половинкой.
+        self._hit_auto = None
+        if self._state != "idle":
+            top = lay["switch_top"]
+            sh = lay["switch_h"]
+            self._hit_ai = (px, top, px + lay["content_w"], top + sh)
+            self._bottom_ai_only = False
+            self._switch(d, self._hit_ai, self._ai_btn, top, sh)
+        else:
+            # В простое панель спрятана: ползунка нет, и нажимать нечего.
+            self._hit_ai = None
+            self._bottom_ai_only = False
+
+        # Метка предупреждения о ключе. Надпись «ИИ не настроен» уже стоит
+        # на самом ползунке; золотая кромка говорит о ней, не занимая строку.
+        if not self._ai_ready and self._hit_ai is not None:
+            box = self._hit_ai
+            _rounded(d, (box[0] * s, box[1] * s, box[2] * s, box[3] * s),
+                     (lay["switch_h"] * s) // 2,
+                     outline=str(pal.get("accent_left", "#d6a84a")), width=max(1, s))
+
+        # Строку подвала подписи закрашивает `_caption_frame`: у него в руках
+        # и подпись, и место под неё. Здесь только рисунок корпуса.
+        self._caption_frame(d, lay, str(pal["bg"]))
+
+        # Хвост рисунка не меняется от кадра к кадру: ползунок, подписи и
+        # кружок занимают свою небольшую часть, а остальное — корпус. Поэтому
+        # уменьшается только то место, где они стоят, и ложится на готовый
+        # уменьшенный корпус: каждый кадр мигания заново уменьшал бы весь
+        # рисунок, а это самая дорогая работа. Отсюда и подписи меняются
+        # редко, и кадров мигания помещается больше.
+        small = self._small_body(w, h)
+        box = self._live_box(lay, w, h)
+        if box is not None:
+            x1, y1, x2, y2 = box
+            patch = img.crop((x1 * ss, y1 * ss, x2 * ss, y2 * ss)).resize(
+                (x2 - x1, y2 - y1), Image.LANCZOS
+            )
+            small.paste(patch, (x1, y1), patch)
+        else:
+            # Полей нет вовсе: кадр целиком из крупного рисунка.
+            small = img.resize((w, h), Image.LANCZOS)
+        self._image = small
+        # Готовую картинку отдаём хранителю: у Tk дешевле уменьшить свою
+        # картинку при показе, чем ехать через PIL для каждого кадра точки.
+        # Картинка уходит отдельным пятном на прозрачном фоне: сквозь пустые
+        # клетки видно то, что за панелью, а край выходит мягким.
+        label = self._label
+        width, height = self._size
+        if label is not None:
+            self._set_photo(label, self._shown_image(small))
+            # Картинка и место под неё — одного размера. На место при показе
+            # окно пересобирается, а картинка в метке своей высоты не знает:
+            # с шириной она теряет высоту, и метка выходит тонкой полосой.
+            label.place_configure(x=0, y=0, width=width, height=height)
+        else:
+            self._window.geometry(f"{width}x{height}")
+        self._window_size_changed(apply_geometry=self._state == "idle")
+
+    def _set_photo(self, label: tk.Label, shown: Image.Image) -> None:
+        """Показать картинку в метке, не оставляя за собой место в Tk.
+
+        Каждый кадр мигания — это новая картинка для Tk. Обычный путь из
+        Pillow даёт ей имя вида `pyimage1`, и после замены такая картинка
+        остаётся в Tk навсегда: за час записи их набираются тысячи, и Tk
+        застревает в поиске места под новые. Поэтому картинка называется
+        сама, а прежняя стирается в тот же миг — в Tk всегда одна картинка
+        панели.
+
+        Покадровый рисунок нужен и снаружи — им снимают панель для проверки.
+        Он кладётся в поле `_frame_image` и меняется вместе с картинкой в Tk:
+        снимок берёт кадр из него (Tk у полупрозрачной картинки свою копию
+        наружу не отдаёт, а снимок экрана отдаёт на этой машине пустоту).
+        """
+        expected = ImageTk.PhotoImage(shown)
+        image = ImageTk.PhotoImage(shown, master=label.tk, name=f"{label._w}-frame")
+        label.configure(image=image)
+        self._photo = image
+        # Та же надпись, что ушла слоем на рисунок: снимки и проверки берут
+        # её отсюда, а не с экрана — Tk у полупрозрачной картинки свою копию
+        # наружу не отдаёт, а снимок экрана отдаёт на этой машине пустоту.
+        self._frame_image = shown.copy()
+        del expected
+
+    def _small_body(self, w: int, h: int) -> Image.Image:
+        """Корпус панели в размере окна, готовый под рисунок кадра.
+
+        Собирается заново только при смене размера, вида, темы или прозрачности
+        окна: всё остальное на кадре — это ползунок, подписи и кружок, и они
+        берутся из крупного рисунка `_live_box` отдельно.
+
+        Только корпус, без светлых полос внутри. Раньше всё место построчных
+        надписей уменьшалось и вклеивалось поверх — выходило сплошным. Полосы
+        увеличивала обратно та же вставка, и в промежутках между строк
+        оставались полупрозрачные точки: сквозь них просвечивало то, что за
+        панелью, и стыки строк выходили смазанными.
+        """
+        key = (int(w), int(h), self._style, id(self._palette), self._glass.mode)
+        stored = getattr(self, "_small_cache", None)
+        if stored is not None and stored[0] == key:
+            return stored[1].copy()
+        body = self._body_image(w, h, _SUPERSAMPLE)
+        small = body.resize((w, h), Image.LANCZOS).copy()
+        self._small_cache = (key, small)
+        return small.copy()
+
+    def _live_box(self, lay: dict[str, int], w: int, h: int) -> tuple[int, int, int, int] | None:
+        """Место рисунка, которое в кадре меняется: всё, кроме полей по краям.
+
+        Корпус, рамка и свет сверху не меняются от кадра к кадру, и это лишь
+        кромка: поле со всех сторон. Всё, что внутри, — надписи, полоса,
+        ползунок и кружок — берётся из крупного рисунка: так у панели нет
+        места, где стык смазывается, а надписи все идут одним путём, с одним
+        сглаживанием.
+        """
+        pad = max(1, lay["pad_y"] // 2)
+        top, left = pad, pad
+        bottom, right = int(h) - pad, int(w) - pad
+        if bottom - top <= 0 or right - left <= 0:
+            return None
+        return (left, top, right, bottom)
+
+    def _body_image(self, w: int, h: int, ss: int) -> Image.Image:
+        """Корпус панели: фон, рамка и свет сверху — готовым рисунком.
+
+        Это то, что не меняется от кадра к кадру: меняются мелкие подписи,
+        ползунок и кружок. Запас пересобирается, только когда меняются
+        размер, вид, тема или увеличение рисунка. Иначе каждый кадр мигания
+        заново рисовал бы корпус через полотно размером во всю панель, а это
+        самая дорогая часть рисунка.
+        """
+        key = (int(w), int(h), int(ss), self._style, id(self._palette),
+               self._glass.mode)
+        stored = getattr(self, "_body_cache", None)
+        if stored is not None and stored[0] == key:
+            return stored[1]
+        pal = self._palette
+        bg = str(pal["bg"])
+        border = str(pal["border"])
         radius = self._spec(_RADIUS)
         r2 = radius * ss
         w2 = w * ss
-        h2 = h * ss
-        bg = str(pal["bg"])
-        border = str(pal["border"])
-
-        # Корпус: фон и рамка. Скругление рисуется сразу в крупном размере —
-        # это и есть то сглаживание, которого не даёт Tk.
-        # Прозрачность клеток рисунка нужна только пути через систему; путь
-        # через Tk рисует корпус плотно, а тонкость даёт прозрачность окна.
-        # Без стекла прозрачность клеток сплющивается на плотный цвет.
+        h2 = max(1, h) * ss
+        img = Image.new("RGBA", (w * ss, h2), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
         body = _hex_rgba(bg) if self._glass.mode == "alpha" else (*_hex_rgba(bg)[:3], 255)
         corners = (0, 0, w2 - 1, h2 - 1)
         if r2 > 0:
@@ -1171,128 +1526,8 @@ class _TkStatusPanel:
             d.rounded_rectangle(corners, radius=r2, outline=border, width=ss)
         else:
             d.rectangle(corners, outline=border, width=ss)
-        if self._style == "smoke":
-            # Кромка идёт по высоте корпуса. Края у корпуса прямые, и полоса
-            # стоит прямой: скруглять её было бы не по чему.
-            top = lay["pad_y"]
-            bottom = h - lay["pad_y"]
-            bar_w = max(2, self._spec(3))
-            mid = (top + bottom) // 2
-            self._accent_bar(d, (0, top, bar_w, mid), str(pal["accent_left"]),
-                             top_round=False, bottom_round=False)
-            self._accent_bar(d, (0, mid, bar_w, bottom), str(pal["accent_right"]),
-                             top_round=False, bottom_round=False)
-
-        # Разделитель между строками и ползунками. Он нужен, только когда
-        # под ним что-то есть: ползунок «Обработка ИИ» — и в записи, и на
-        # ходу распознавания. В остальных состояниях под чертой пусто, и
-        # линия висела бы без пары.
-        if self._state in ("recording", "transcribing", "processing"):
-            divider = Image.new("RGBA", (w2, h2), (0, 0, 0, 0))
-            dd = ImageDraw.Draw(divider)
-            dy = lay["divider_y"]
-            dd.line((lay["pad_x"] * ss, dy * ss, (w - lay["pad_x"]) * ss, dy * ss),
-                    fill=_rgba(border, 0.55), width=ss)
-            img.alpha_composite(divider)
-
-        s = ss
-        px = lay["pad_x"]
-
-        # Строка состояния.
-        cx = px
-        cy = lay["status_top"] + lay["status_h"] // 2
-        if self._state == "recording":
-            # Кружок записи рисуется прямо на рисунке, в центре строки, где и
-            # подпись: центру строки подчиняются все окружности кружка.
-            slot = self._spec(_DOT_SLOT)
-            self._draw_dot(d, px + slot // 2, cy)
-            cx = px + slot + self._spec(4)
-        title = {
-            "recording": "Запись — говорите",
-            # Пока идёт распознавание, подписи нет: ход и так виден
-            # полосами, а «Распознаю…» человеку мешало (см. историю панели).
-            "transcribing": "",
-            # Обработку сам ползунок внизу и показывает — вторая полоса.
-            "processing": "",
-        }.get(self._state, "")
-        self._text(d, cx * s, cy * s, title, fonts.title, str(pal["title"]), "lm")
-
-        # Кнопки справа: крестик у края, «Готово» у него.
-        ax = w - px - self._spec(_ABORT)
-        self._hit_abort = (ax, cy - self._spec(_ABORT) // 2, ax + self._spec(_ABORT), cy + self._spec(_ABORT) // 2)
-        active = self._hover_abort or time.monotonic() < self._pressed_abort_until
-        bg_a, fg_a, br_a = self._abort_colors(active)
-        self._button(d, (ax, cy - self._spec(_ABORT) // 2, ax + self._spec(_ABORT),
-                         cy + self._spec(_ABORT) // 2), bg_a, fg_a, br_a, self._spec(8))
-        self._text(d, (ax + self._spec(_ABORT) // 2) * s, cy * s, self._icon, fonts.icon, fg_a, "mm")
-
-        if self._state == "recording":
-            dx = ax - self._spec(_GAP) - self._spec(_DONE_W)
-            self._hit_stop = (dx, cy - self._spec(_DONE_H) // 2, dx + self._spec(_DONE_W),
-                              cy + self._spec(_DONE_H) // 2)
-            active = self._hover_stop or time.monotonic() < self._pressed_stop_until
-            fill, fg, br, shadow = self._stop_colors(active)
-            self._button(d, self._hit_stop, fill, fg, br, self._spec(8), shadow, glow=self._light())
-            self._text(d, (dx + self._spec(_DONE_W) // 2) * s, cy * s, "Готово",
-                       fonts.body, fg, "mm")
-        else:
-            # Пока идёт распознавание и обработка, «Готово» нет: закончить
-            # нечего, остаётся крестик — им работу отменяют.
-            self._hit_stop = None
-
-        if self._state in ("recording", "transcribing", "processing"):
-            # Ползунки внизу. На записи их два в ряд ровно по половине; на
-            # ходу работы остаётся один «Обработка ИИ» на всю ширину — им
-            # человек решает на лету, идёт ли текст через модель.
-            top = lay["switch_top"]
-            sh = lay["switch_h"]
-            half = (lay["content_w"] - self._spec(_GAP)) // 2
-            self._hit_auto = None
-            if self._state == "recording":
-                self._hit_ai = (px + half + self._spec(_GAP), top,
-                                px + 2 * half + self._spec(_GAP), top + sh)
-                self._bottom_ai_only = False
-            else:
-                self._hit_ai = (px, top, px + lay["content_w"], top + sh)
-                self._bottom_ai_only = True
-            self._switch(d, self._hit_ai, self._ai_btn, top, sh)
-        else:
-            # Запись: ползунков нет, есть доли хода прошлой диктовки.
-            self._hit_auto = None
-            self._hit_ai = None
-            self._bottom_ai_only = False
-            self._draw_progress(d, lay)
-        if self._state in ("transcribing", "processing") and self._detail:
-            self._text(d, px * s, lay["detail_top"] * s, self._detail, fonts.small,
-                       mix(str(pal["title"]), bg, 0.45), "la",
-                       max_width=(lay["content_w"] - self._spec(4)) * s)
-
-        # Метка предупреждения о ключе. Надпись «ИИ не настроен» уже стоит
-        # на самом ползунке; золотая кромка говорит о ней, не занимая строку.
-        if not self._ai_ready and self._hit_ai is not None:
-            box = self._hit_ai
-            _rounded(d, (box[0] * s, box[1] * s, box[2] * s, box[3] * s),
-                     (lay["switch_h"] * s) // 2,
-                     outline=str(pal.get("accent_left", "#d6a84a")), width=max(1, s))
-
-        small = img.resize((w, h), Image.LANCZOS)
-        self._image = small
-        # Готовую картинку отдаём хранителю: у Tk дешевле уменьшить свою
-        # картинку при показе, чем ехать через PIL для каждого кадра точки.
-        # Картинка уходит отдельным пятном на прозрачном фоне: сквозь пустые
-        # клетки видно то, что за панелью, а край выходит мягким.
-        self._photo = ImageTk.PhotoImage(self._shown_image(small).convert("RGBA"))
-        label = self._label
-        width, height = self._size
-        if label is not None:
-            # Картинка и место под неё — одного размера. На место при показе
-            # окно пересобирается, а картинка в метке своей высоты не знает:
-            # с шириной она теряет высоту, и метка выходит тонкой полосой.
-            label.configure(image=self._photo)
-            label.place_configure(x=0, y=0, width=width, height=height)
-        else:
-            self._window.geometry(f"{width}x{height}")
-        self._window_size_changed(apply_geometry=self._state == "idle")
+        self._body_cache = (key, img)
+        return img
 
     def _window_color(self) -> str:
         """Плотный цвет окна под рисунком: старший цвет панели.
@@ -1308,9 +1543,20 @@ class _TkStatusPanel:
         Прозрачные клетки у стекла пропадают сами: окно под ними видно
         насквозь. Без стекла Tk вывел бы их чёрными, поэтому запасной путь
         сплющивает рисунок на свой же плотный фон — ровно как раньше.
+
+        В простом окне без прозрачности рисунок всегда плотный: светлых
+        полос и слоёв с альфой там толком не вышло, и полупрозрачные клетки
+        поверх плотного поля окна расходятся по цвету с панелью — строка
+        выходит мыльной. На экране при этом ничего не меняется: сплющивание
+        даёт ровно то, что показало бы окно само.
         """
-        if self._glass.ok:
+        if self._glass.ok and self._glass.mode == "alpha":
             return image
+        # Окно плотное: рисунок кладётся на поле панели, и картинка уходит в
+        # окно в размере экрана. Иначе Tk сам уменьшает её при показе со всей
+        # накопленной прозрачностью, и по панели идут клетчатые полосы и
+        # смазанные стыки строк. Итог совпадает с тем, что окно показало бы
+        # само, а буквы ложатся той же резкой клеткой, что и на панели.
         solid = Image.new("RGB", image.size, _solid(str(self._palette.get("bg", "#000000"))))
         solid.paste(image, (0, 0), image if image.mode == "RGBA" else None)
         return solid
@@ -1337,31 +1583,92 @@ class _TkStatusPanel:
             self._reposition()
 
     def _draw_progress(self, d: ImageDraw.ImageDraw, lay: dict[str, int]) -> None:
-        """Ступени хода работы: распознавание и, если включена, обработка.
+        """Ступени хода работы на своём месте: распознавание и, если есть, ИИ.
 
-        Ступени различаются меткой перед полосой, а не порядком: квадрат с
-        числом — распознавание, ромб с блеском — ИИ. Без метки две полоски
-        друг под другом читались бы как одна длинная. Ступень без итога стоит
-        ровно такой же, как соседняя, только пустой: на её фоне полоса её
-        хода видна целиком.
+        Строка состояния теперь рисует ход сама (`_draw_status_progress`):
+        полоса стоит на месте записи. Этот вход оставлен, чтобы зов прежнего
+        кода не падал, — он рисует ту же полосу.
         """
         px = lay["pad_x"]
-        bar_w = lay["content_w"]
-        bar_h = lay["bar_h"]
-        ai_on = self._ai_enabled
-        note = ""
-        if self._ai_result is not None:
-            note = "готово" if self._ai_result else "без обработки"
+        right = px + lay["content_w"]
+        self._draw_status_progress(
+            d, lay, px, right,
+            lay["progress_top"], lay["progress_h"],
+            lay["detail_top"],
+        )
 
-        self._stage(d, px, lay["stage1_top"], bar_w, bar_h, "1", self._shown,
-                    {"active": True, "done": self._transcribe_done},
-                    "готово" if self._transcribe_done else "")
-        if self._show_stage2():
-            self._stage(d, px, lay["stage2_top"], bar_w, bar_h, "ai", self._ai_shown,
-                        {"active": ai_on, "done": self._ai_result is True,
-                         "failed": self._ai_result is False,
-                         "doc": self._state == "processing"},
-                        note)
+    def _draw_status_progress(
+        self,
+        d: ImageDraw.ImageDraw,
+        lay: dict[str, int],
+        left: int,
+        right: int,
+        bar_top: int,
+        bar_h: int,
+        text_top: int,
+    ) -> None:
+        """Полоса хода и подпись под ней — на месте строки «Запись — говорите».
+
+        Полоса тянется от левого края до крестика: места в строке столько же,
+        сколько было у подписи «Запись — говорите» и «Готово» вместе. Под ней
+        — мелкая подпись «распознаю… 12 сек · ~8 сек осталось». Обе живут
+        внутри строки состояния, поэтому окно не растёт и не переставляется.
+
+        Ступень одна: во время распознавания полоса показывает его ход, во
+        время обработки — ход ИИ; готовое отмечается словом справа. Полоса
+        прежняя: тот же лоток, та же заливка с пятном на конце и бегущим
+        отсветом — без неё ход не видно вовсе.
+        """
+        s = self._ss
+        pal = self._palette
+        fonts = self._fonts
+        if self._state == "processing":
+            value = self._ai_shown if self._ai_shown > 0 else self._shown
+            failed = self._ai_result is False
+            done = self._ai_result is True
+            doc = True
+            tail = "готово" if done else ("без обработки" if failed else "")
+        else:
+            value = self._shown
+            failed = False
+            done = self._transcribe_done
+            doc = False
+            tail = "распознано" if done else ""
+        # Подложка под хвост: справа от полосы хвост стоит на том же поле, что
+        # и вся строка. Без неё в клетках под ним видна подложка корпуса —
+        # светлая полоса, от которой хвост читается грязным.
+        if tail:
+            tail_x = left + self._spec(14) + self._spec(8) + max(
+                self._spec(40), right - left - self._spec(14) - self._spec(8)
+                - self._stage_tail_width(tail))
+            d.rectangle((tail_x * s, bar_top * s,
+                         (right + self._spec(4)) * s, (bar_top + bar_h) * s),
+                        fill=_rgba(str(pal["bg"]), 1.0))
+        self._stage(
+            d, left, bar_top, max(self._spec(40), right - left), bar_h,
+            "ai" if self._state == "processing" else "1",
+            value, {"active": True, "done": done, "failed": failed, "doc": doc},
+            tail,
+        )
+        # Подпись хода: строка, место, цвет и сколько ей отдано ширины. Она
+        # не заходит под крестик: он висит в верхней половине строки и не
+        # мешает, но длинная подпись под ним читалась бы хуже — поэтому
+        # кончается раньше. Слишком длинная подпись ужимается по словам, а не
+        # обрезается посреди слова.
+        text = self._detail or ("распознаю…" if self._state == "transcribing" else "обрабатываю…")
+        color = mix(str(pal["title"]), str(pal["bg"]), 0.45)
+        limit = right - left - self._spec(_ABORT) + self._spec(4)
+        face = fonts.small[0]
+        self._caption_text = self._fit(face, text, max(self._spec(40), limit) * s)
+        self._caption_at = (left, text_top)
+        self._caption_color = color
+
+    def _stage_tail_width(self, tail: str) -> int:
+        """Сколько точек занимает хвост ступени справа от полосы."""
+        if not tail:
+            return 0
+        face = self._fonts.tiny[0]
+        return int(_text_size(face, tail)[0] / self._ss) + self._spec(8)
 
     def _stage(
         self,
@@ -1391,10 +1698,7 @@ class _TkStatusPanel:
         gap = self._spec(8)
         bar_x = px + mark_box + gap
         cy = top + height // 2
-        tail_w = 0
-        if tail:
-            face = fonts.tiny[0]
-            tail_w = int(_text_size(face, tail)[0] / s) + self._spec(8)
+        tail_w = self._stage_tail_width(tail)
         bar_w = max(self._spec(40), width - mark_box - gap - tail_w)
 
         # Метка ступени: квадрат с числом у первой, ромб у второй. В работе
@@ -1418,8 +1722,17 @@ class _TkStatusPanel:
 
         # Полоса: лоток, заливка и мягкое пятно у её конца. Отсвет бежит,
         # только пока ступень идёт: собранная ступень не должна звать.
+        #
+        # Лоток и заливка — плоские: скругляются только края полосы, а тело
+        # рисуется прямоугольником. Скруглённый прямоугольник на половине
+        # долей выходит с прозрачной жилой под верхней гранью на всю длину
+        # полосы, и она видна клетчатой полосой.
+        radius = height * s // 2
         _rounded(d, (bar_x * s, top * s, (bar_x + bar_w) * s, (top + height) * s),
-                 height * s // 2, fill=str(pal["bar_bg"]))
+                 radius, fill=str(pal["bar_bg"]))
+        d.rectangle((bar_x * s, (top + 1) * s, (bar_x + bar_w) * s,
+                     (top + height - 1) * s),
+                    fill=str(pal["bar_bg"]))
         fill_w = max(height, frac * bar_w) if frac > 0 else 0.0
         bar_color = self._doc_color() if doc else self._bar_color(
             fraction=frac, done=done, failed=failed)
@@ -1434,13 +1747,28 @@ class _TkStatusPanel:
             )
             d._image.paste(spot, at, spot)
             _rounded(d, (bar_x * s, top * s, (bar_x + fill_w) * s, (top + height) * s),
-                     height * s // 2, fill=bar_color)
+                     radius, fill=bar_color)
+            body_left = bar_x + (height // 2 if fill_w > height else 0)
+            body_right = bar_x + fill_w - (height // 2 if fill_w > height else 0)
+            if body_right > body_left:
+                d.rectangle((body_left * s, (top + 1) * s, body_right * s,
+                             (top + height - 1) * s),
+                            fill=bar_color)
             if doc and fill_w > height:
                 self._sheen(d, bar_x, top, fill_w, height, self._spec(_SHEEN_STRIP))
         if tail:
             tx = bar_x + bar_w + self._spec(8)
+            face = fonts.tiny[0]
+            box = face.getbbox(tail, anchor="lm")
+            self._tail = (
+                tail,
+                (int(round((tx + box[0]) / s)), int(round((cy + box[1]) / s)),
+                 int(round((tx + box[2]) / s)), int(round((cy + box[3]) / s))),
+            )
             self._text(d, tx * s, cy * s, tail, fonts.tiny,
                        str(pal["dot"]) if failed else str(pal["title"]), "lm")
+        else:
+            self._tail = ("", (0, 0, 0, 0))
 
     def _doc_color(self) -> str:
         """Цвет второй ступени: узнаётся по цвету, без чтения подписи."""
@@ -1645,6 +1973,18 @@ class _TkStatusPanel:
         pad = self._spec(_TRACK_PAD)
         knob = self._spec(_KNOB)
         left = x1 + self._spec(6)
+        # Узкая плашка: ползунок и подпись не влезают рядом — надпись уходит
+        # вниз, а внутри плашки остаётся только ползунок. Иначе надпись
+        # срезалась бы краем плашки и наехала бы на соседнюю.
+        inner = x2 - left - self._spec(6)
+        between = self._spec(7)
+        text_w = inner - track_w - between
+        if text_w < self._spec(56):
+            # Узкая плашка: подпись рядом с ползунком срезалась бы краем и
+            # наехала бы на соседнюю плашку. Тогда ползунок ужимается до
+            # своей высоты, а если и так тесно — подписи в плашке нет.
+            track_w = min(track_w, inner)
+        stack = text_w < self._spec(56)
         ty1 = top + (height - track_h) // 2
         ty2 = ty1 + track_h
         if state.progress > 0.05:
@@ -1663,37 +2003,56 @@ class _TkStatusPanel:
             (kx * s, (ty1 + pad) * s, (kx + knob) * s, (ty2 - pad) * s),
             fill=colors["knob"],
         )
-        self._text(
-            d,
-            (left + track_w + self._spec(7)) * s,
-            (top + height / 2) * s,
-            state.text,
-            self._fonts.small,
-            colors["fg"],
-            "lm",
-            max_width=(x2 - (left + track_w + self._spec(7)) - self._spec(6)) * s,
-        )
+        if not stack:
+            self._text(
+                d,
+                (left + track_w + between) * s,
+                (top + height / 2) * s,
+                state.text,
+                self._fonts.small,
+                colors["fg"],
+                "lm",
+                max_width=text_w * s,
+            )
 
     def _draw_dot(
         self,
         d: ImageDraw.ImageDraw,
         center_x: int,
         center_y: int,
-    ) -> None:
+    ) -> tuple[int, int, int, int]:
         """Кружок записи прямо на рисунке: мигает, выпускает волны и ореол.
 
         Раньше кружок лежал отдельным слоем и накладывался на картинку. Слой
         занимал 20 точек, а кружок в нём — середину: пустой верх слоя и
         сдвигал кружок выше строки. Здесь каждая окружность рисуется в своих
         координатах от центра строки, поэтому съехать ей некуда.
+
+        Мерцает он в двух ритмах: частое и плавное — у самого кружка, редкая
+        и заметная волна — кольцом вокруг. Время мерцания считает свой таймер
+        от начала мигания, а не приход данных: поэтому мерцание не застывает,
+        даже когда на панель не приходит ни одной вести.
+
+        Возвращает место, которое кружок занял на панели: и сам кружок, и
+        волны вокруг него. По нему видно, что буквы подписи он не задевает.
         """
         pal = self._palette
         s = self._ss
         scale = self._spec(1) * self._ss  # точка на экране в клетках рисунка
         cxl, cyl = center_x * s, center_y * s
+        # Самая широкая окружность кружка: ореол вокруг самого кружка и волны
+        # вокруг него. Место кружка на панели считается по ней.
+        halo = 9.0 * scale
+        wave_max = 12.0 * scale
         elapsed = time.monotonic() - self._pulse_started
         beat = (elapsed % _PULSE_BEAT_S) / _PULSE_BEAT_S
+        # Частое мерцание: дважды в секунду, плавно в обе стороны, без рывков.
+        breath = (elapsed * _BLINK_HZ) % 1.0
+        breath = breath * breath * (3 - 2 * breath)
         wave_alpha = float(pal["dot_glow_alpha"])
+        # Волны от редкого чуть-чуть: пунктирными ободками их не видно — на
+        # уменьшении они выходят точечными, а не кольцами. Поэтому круг
+        # гаснет и разгорается одним ободком и частым мерцанием.
         for shift in (0.0, 0.5):
             t = (beat + shift) % 1.0
             radius = (3 + 9 * math.sqrt(t)) * scale
@@ -1702,16 +2061,74 @@ class _TkStatusPanel:
                 continue
             d.ellipse((cxl - radius, cyl - radius, cxl + radius, cyl + radius),
                       outline=_rgba(str(pal["dot_wave"]), alpha), width=s)
+        # Та самая частота: яркость ходит между полной и тихой, и тише всего
+        # — на четверть. Не в ноль: кружок видно всегда, но видно и то, что
+        # он живёт. Гаснет оно заметно лишь потому, что кадров много и путь
+        # складывается целиком, а не потому, что каждый кадр тёмный.
+        lit = 1.0 - _BLINK_FADE * breath
+        self._draw_count += 1
+        core = 5 * scale
+        # Редкий такт тоже живёт: вспышка в начале такта и плавное угасание.
         if beat < _PULSE_PEAK_MS / 1000:
             pulse = 1.0
         else:
             pulse = max(0.45, 1.0 - 0.55 * (beat - 0.11) / 0.89)
-        halo = 8.5 * scale
+        # Сам кружок гаснет к тихой ступени; ореол тоже слабеет, но его
+        # прозрачность — по альфе, ровно, без зубцов и ступеней.
+        core_color = mix(str(pal["dot"]), str(pal["bg"]), (1 - lit) * 0.72)
+        glow = min(1.0, 0.5 * lit * pulse * wave_alpha)
         d.ellipse((cxl - halo, cyl - halo, cxl + halo, cyl + halo),
-                  fill=_rgba(str(pal["dot_glow"]), min(1.0, 0.55 * pulse * wave_alpha)))
-        core = 5 * scale
+                  fill=_rgba(str(pal["dot_glow"]), glow))
         d.ellipse((cxl - core, cyl - core, cxl + core, cyl + core),
-                  fill=_rgba(mix(str(pal["dot"]), str(pal["bg"]), (1 - pulse) * 0.75), 1.0))
+                  fill=_rgba(core_color, 1.0))
+        reach = max(halo, wave_max)
+        point = self._spec(1)
+        outer = int(reach / s) + 1
+        return (
+            center_x - outer, center_y - outer,
+            center_x + outer, center_y + outer,
+        )
+
+    def _caption_frame(self, d: ImageDraw.ImageDraw, lay: dict[str, int], bg: str) -> None:
+        """Строка подвала: её поле, подпись хода и хвост ступени.
+
+        Сперва строка закрашивается полем корпуса на всю ширину панели —
+        панель здесь сплошная. Без этого в промежутке между полосой и
+        подписью лежали полупрозрачные точки уменьшенного корпуса, и в них
+        просвечивала подпись прошлого кадра. Ползунок стоит ниже строки, в
+        своём поле, так что закрашивать его нечем.
+
+        Потом ложится подпись тем же путём, что и остальные надписи
+        (`_text`): слоем на прозрачном фоне, который собран по крупному
+        рисунку и уменьшен вместе с ним. Подпись пишется сюда же, а не
+        отдельной вставкой после уменьшения: тогда у неё и у остальных надписей
+        одно сглаживание.
+
+        Где легли буквы, помечается в `_texts`: по этим местам проверки вёрстки
+        ищут наезды и выход за окно. Место записывается в точках экрана — в
+        тех же, в каких измеряется окно: рисунок больше окна ровно во столько
+        раз, во сколько панель крупнее макета.
+        """
+        if self._state not in ("transcribing", "processing"):
+            return
+        s = self._ss
+        w = self._spec(_PANEL_W)
+        d.rectangle((0, lay["detail_top"] * s, w * s,
+                     (lay["detail_top"] + lay["detail_h"]) * s),
+                    fill=_rgba(bg, 1.0))
+        # Всё, что легло на крупный рисунок после раздачи долей (полосы,
+        # подписи), уменьшается вместе с ним: стирать здесь нечего, записи о
+        # подписях прошлого кадра тоже не годятся. Отсюда новый список.
+        self._texts = []
+        if getattr(self, "_caption_text", ""):
+            left, top = self._caption_at
+            self._text(d, left * s, top * s, self._caption_text, self._fonts.small,
+                       self._caption_color, "la")
+        # Хвост ступени и его место на панели: по ним проверки видят, что он не
+        # наехал на крестик и на верхнюю строку.
+        tail = getattr(self, "_tail", ("", (0, 0)))
+        if tail[0]:
+            self._texts.append((tail[0], tail[1]))
 
     def _text(
         self,
@@ -1724,22 +2141,35 @@ class _TkStatusPanel:
         anchor: str = "la",
         max_width: int | None = None,
     ) -> None:
-        """Подпись слоем: на прозрачном фоне, поверх рисунка.
+        """Подпись прямо на рисунке панели.
 
-        Прямо в рисунок текст не пишется: буквы с прозрачным краем лежат на
-        фоне рисунка, и при уменьшении их края гасятся. Меняется подпись —
-        весь рисунок идёт в окно заново, и подписи с краями читались бы как
-        мелькание. Слоем текст ложится на рисунок уже уменьшенным, поэтому
-        перерисовывается только то, что поменялось.
+        Буквы пишутся в крупный рисунок и уменьшаются вместе с ним — тем же
+        путём, что и формы панели. Так у них то же сглаживание, что у
+        остального, и они не читаются наклейкой.
+
+        Где лечь подписи, считается по её границам: по этим числам проверки
+        вёрстки ищут наезды и выход за окно. Числа в точках экрана, как у
+        окна, а не в клетках крупного рисунка.
         """
         if not text:
             return
         face, _size = font
         if max_width is not None:
             text = self._fit(face, text, max_width)
-        layer = Image.new("RGBA", d._image.size, (0, 0, 0, 0))
-        ImageDraw.Draw(layer).text((x, y), text, font=face, fill=color, anchor=anchor)
-        d._image.alpha_composite(layer)
+        left, top, right, bottom = face.getbbox(text, anchor=anchor)
+        # Где подпись легла на панели: по этим числам проверки вёрстки
+        # смотрят, что она не вылезла за окно и не наехала на соседнюю.
+        # Числа в точках экрана, как у окна, а не в клетках крупного рисунка.
+        scale = self._ss
+        box = (int(round((x + left) / scale)), int(round((y + top) / scale)),
+               int(round((x + right) / scale)), int(round((y + bottom) / scale)))
+        self._texts.append((text, box))
+        # Буквы кладутся прямо на крупный рисунок. Раньше они шли отдельным
+        # слоем с прозрачным фоном, и на крупной картинке альфа теряла края
+        # букв: «Готово» выходило кашей. Слой нужен был, когда текст
+        # накладывался уже после уменьшения; теперь рисунок уходит в окно
+        # одним куском, и буквы уменьшаются вместе с ним — как на макете.
+        d.text((x, y), text, font=face, fill=color, anchor=anchor)
 
     def _fit(
         self,
@@ -1747,13 +2177,27 @@ class _TkStatusPanel:
         text: str,
         max_width: float,
     ) -> str:
-        """Укоротить подпись, если она не влезает в ползунок."""
+        """Укоротить подпись, если она не влезает в своё место.
+
+        Сперва пробуем уложить подпись целиком. Если не выходит — режем по
+        словам и ставим многоточие: слово посреди не рвём, и запятые с
+        точками к многоточию не прилипают.
+        """
         if _text_size(font, text)[0] <= max_width:
             return text
-        ellipsis = "..."
-        while text and _text_size(font, text + ellipsis)[0] > max_width:
-            text = text[:-1]
-        return text + ellipsis if text else ""
+        ellipsis = "…"
+        words = text.split()
+        while words:
+            candidate = " ".join(words).rstrip(".,;:·—- ") + ellipsis
+            if _text_size(font, candidate)[0] <= max_width:
+                return candidate
+            words.pop()
+        # Даже одно слово не влезло: тогда режем по буквам.
+        short = text
+        while short and _text_size(font, short.rstrip(".,;:·—- ") + ellipsis)[0] > max_width:
+            short = short[:-1]
+        short = short.rstrip(".,;:·—- ")
+        return short + ellipsis if short else ""
 
     # --- перерисовка с задержкой ------------------------------------------
 
@@ -1770,19 +2214,45 @@ class _TkStatusPanel:
     # --- состояние точки записи -------------------------------------------
 
     def _start_pulse(self) -> None:
-        self._pulse_started = time.monotonic()
+        """Пойти миганию кружка записи.
+
+        Мигание идёт своим чередом и от данных не зависит: кадр за кадром по
+        таймеру, раз в _PULSE_MS. Так было и до разделения панели на записи
+        и распознавание; теперь и на распознавании кружок мигает, потому что
+        мигание не привязано к записи.
+
+        Счётчик кадров растёт сам: по нему видно, что таймер идёт, даже когда
+        на панель не приходит ни одной вести.
+        """
         if self._pulse_job is None and self._alive:
-            self._pulse_job = 0
-            self._after(_PULSE_MS, self._tick_pulse)
+            self._pulse_started = time.monotonic()
+            self._pulse_frames = 0
+            self._pulse_job = self._after(_PULSE_MS, self._tick_pulse) or ""
 
     def _tick_pulse(self) -> None:
-        if self._state != "recording" or not self._alive:
+        if not self._alive:
             self._pulse_job = None
             return
+        if not self._window_shown:
+            # Панель спрятана: мигать нечему. Таймер встаёт и заводится снова
+            # при показе, а не молотит вхолостую.
+            self._pulse_job = None
+            return
+        self._pulse_frames += 1
         self._render()
-        self._after(_PULSE_MS, self._tick_pulse)
+        # Следующий кадр — ровно один на круг тика. Раньше он ставился дважды:
+        # и до рисования, и после, — и очередь Tk за секунду набегала
+        # сотнями задач, а панель тикала ими, пока их не разгрузишь.
+        self._pulse_job = self._after(_PULSE_MS, self._tick_pulse) or ""
 
     def _stop_pulse(self) -> None:
+        """Погасить мигание и снять с очереди Tk его следующий кадр.
+
+        Погасить поле мало: уже поставленный `after` доживёт до своего срока,
+        снова заведёт сам себя и размножится. Поэтому следующий кадр снимается
+        с очереди прямо здесь.
+        """
+        self._cancel(self._pulse_job)
         self._pulse_job = None
 
     def _tween_switch(self, state: _SwitchState, target: float) -> None:
@@ -1790,13 +2260,23 @@ class _TkStatusPanel:
             state.progress = target
             return
         start = state.progress
+        step = state.progress
 
         def _tick(i: int) -> None:
-            state.progress = start + (target - start) * (i / _COLOR_STEPS)
+            nonlocal step
+            step = start + (target - start) * (i / _COLOR_STEPS)
+            state.progress = step
             self._request_render()
 
-        for i in range(1, _COLOR_STEPS + 1):
-            self._after(_COLOR_MS * i, lambda k=i: _tick(k))
+        # Шаги плавного переключения идут друг за другом: второй ставится,
+        # когда прошёл первый. Раньше все они ставились разом, и очередь Tk
+        # держала десять задач на каждое нажатие.
+        def _next(i: int) -> None:
+            _tick(i)
+            if i < _COLOR_STEPS and self._alive:
+                self._after(_COLOR_MS, lambda: _next(i + 1))
+
+        self._after(_COLOR_MS, lambda: _next(1))
 
     # --- мышь ---------------------------------------------------------------
 
@@ -1950,15 +2430,72 @@ class _TkStatusPanel:
     # --- перетаскивание -----------------------------------------------------
 
     def _reposition(self) -> None:
+        """Поставить панель у правого нижнего угла рабочего поля экрана.
+
+        Правый нижний угол берётся у рабочего поля, а не у всего экрана: за
+        панелью задач место панели не будет, и нижний край с ползунком не
+        уедет под неё. Экран — тот, что ближе к правому нижнему углу или
+        под панелью сейчас; у нескольких экранов это тот, на котором она
+        стоит.
+        """
         if self._root is None or self._window is None:
             return
         if self._drag_active:
             return
         self._window.update_idletasks()
         width, height = self._size
-        x = self._root.winfo_screenwidth() - width - self._spec(_MARGIN_X)
-        y = self._root.winfo_screenheight() - height - self._spec(_MARGIN_Y)
+        work = self._work_area()
+        right = work[2] if work is not None else _screen_width(self._root)
+        bottom = work[3] if work is not None else _screen_height(self._root)
+        left = work[0] if work is not None else 0
+        top = work[1] if work is not None else 0
+        margin_x = self._spec(_MARGIN_X)
+        margin_y = self._spec(_MARGIN_Y)
+        # Не крупнее рабочего поля: на малом экране лишнее отрежется краем.
+        width = min(width, max(1, right - left))
+        height = min(height, max(1, bottom - top))
+        x = max(left, right - width - margin_x)
+        y = max(top, bottom - height - margin_y)
         self._window.geometry(f"{width}x{height}+{x}+{y}")
+        self._shown_box = (x, y, width, height)
+
+    def _work_area(self) -> tuple[int, int, int, int] | None:
+        """Рабочее поле экрана под панелью: без панели задач.
+
+        Спрашивается у Windows для того экрана, где панель стоит: у
+        нескольких экранов и разного масштаба весь экран и рабочее поле
+        расходятся, а панель задач бывает только на одном из них.
+        """
+        if sys.platform != "win32":
+            return None
+        try:
+            from ctypes import wintypes  # noqa: PLC0415
+
+            user32 = ctypes.windll.user32
+            x, y = 0, 0
+            try:
+                x, y = self._window.winfo_x(), self._window.winfo_y()
+            except tk.TclError:
+                pass
+            point = wintypes.POINT(int(x) + 12, int(y) + 12)
+            monitor = user32.MonitorFromPoint(point, 2)  # 2 — ближайший
+
+            class _MonitorInfo(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.DWORD),
+                    ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT),
+                    ("dwFlags", wintypes.DWORD),
+                ]
+
+            info = _MonitorInfo()
+            info.cbSize = ctypes.sizeof(_MonitorInfo)
+            if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                return None
+            rect = info.rcWork
+            return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+        except Exception:  # noqa: BLE001 — без системы работаем по всему экрану
+            return None
 
     def _begin_local_grab(self) -> None:
         """Локальный захват: панель остаётся перетаскиваемой, другие окна не блокируются.
@@ -2019,34 +2556,55 @@ class _TkStatusPanel:
         self._drag_moved = False
 
     def _clamp_to_screen(self) -> None:
-        """Не даём утащить панель за пределы экрана."""
+        """Не даём утащить панель за пределы рабочего поля экрана.
+
+        За край можно: панель без рамки и без полосы заголовка, и человеку
+        порой так удобнее. А вот низ и правый край держатся рабочего поля:
+        под панелью задач окно не было бы видно целиком.
+        """
         if self._root is None or self._window is None:
             return
         self._window.update_idletasks()
-        screen_w = self._root.winfo_screenwidth()
-        screen_h = self._root.winfo_screenheight()
         width, height = self._size
-        x = min(max(self._window.winfo_x(), _DRAG_BORDER),
-                max(_DRAG_BORDER, screen_w - width - _DRAG_BORDER))
-        y = min(max(self._window.winfo_y(), _DRAG_BORDER),
-                max(_DRAG_BORDER, screen_h - height - _DRAG_BORDER))
+        work = self._work_area()
+        if work is None:
+            screen_w, screen_h = _screen_width(self._root), _screen_height(self._root)
+            work = (0, 0, screen_w, screen_h)
+        left, top, right, bottom = work
+        x = min(max(self._window.winfo_x(), left - width + _DRAG_BORDER),
+                max(left, right - width - _DRAG_BORDER))
+        y = min(max(self._window.winfo_y(), top),
+                max(top, bottom - height - _DRAG_BORDER))
         self._window.geometry(f"+{x}+{y}")
+        self._shown_box = (x, y, width, height)
 
     # --- вид и тема ---------------------------------------------------------
 
-    def _after(self, delay: int, callback: Callable[[], None]) -> bool:
-        """Поставить действие в очередь потока Tk. False — окно уже закрыто.
+    def _after(self, delay: int, callback: Callable[[], None]) -> str | None:
+        """Поставить действие в очередь потока Tk. None — окно уже закрыто.
 
         После выхода из цикла окна `after` бросает RuntimeError и пишет его в
         журнал. Это не поломка, поэтому проверяем заранее и молчим.
+
+        Возвращает номер постановки: по нему несостоявшуюся задачу можно
+        снять с очереди. Без этого погашенный таймер снова себя заводит, когда
+        дойдёт его срок, и очередь Tk пухнет от мертвых задач.
         """
         if self._root is None or not self._alive:
-            return False
+            return None
         try:
-            self._root.after(delay, callback)
-            return True
+            return str(self._root.after(delay, callback))
         except (RuntimeError, tk.TclError):
-            return False
+            return None
+
+    def _cancel(self, job: str | None) -> None:
+        """Снять отложенную задачу с очереди Tk, если её срок ещё не пришёл."""
+        if not job or self._root is None:
+            return
+        try:
+            self._root.after_cancel(job)
+        except (RuntimeError, tk.TclError):
+            pass
 
     def set_style(self, style: str) -> None:
         """Сменить вид панели. Можно звать из любого потока."""
@@ -2277,10 +2835,16 @@ class _TkStatusPanel:
     def _start_bar(self) -> None:
         if self._bar_job is not None or not self._alive:
             return
-        self._bar_job = 0
-        self._after(_BAR_MS, self._tick_bar)
+        self._bar_job = self._after(_BAR_MS, self._tick_bar) or ""
 
     def _stop_bar(self) -> None:
+        """Погасить ход и снять с очереди Tk его следующий кадр.
+
+        Так же, как у мигания: иначе поставленный `after` доживёт до срока и
+        снова заведёт сам себя, и очередь Tk наполнится кадрами хода, которого
+        уже нет.
+        """
+        self._cancel(self._bar_job)
         self._bar_job = None
 
     def _tick_bar(self) -> None:
@@ -2300,7 +2864,7 @@ class _TkStatusPanel:
         if busy:
             self._ai_shown = near
         self._render()
-        self._after(_BAR_MS, self._tick_bar)
+        self._bar_job = self._after(_BAR_MS, self._tick_bar) or ""
 
     @staticmethod
     def _step(shown: float, target: float) -> float:
@@ -2382,6 +2946,10 @@ class _TkStatusPanel:
             self._reset_stages(state)
         self._note_ai_progress()
         self._move_progress(progress)
+        # Состояние и доли переживают переезд окна: рисунок после переезда
+        # берёт их отсюда, а не из прошлой раскладки. Иначе окно пришло бы на
+        # место с высотой одного состояния, а рисунок вышел бы другого.
+        start = state
         if state == "recording" and previous != "recording":
             self._recording_since = time.monotonic()
         elif state != "recording":
@@ -2393,21 +2961,60 @@ class _TkStatusPanel:
             self._hide_window()
             return
 
-        if state == "recording" and previous != "recording":
-            self._start_pulse()
-        if state != "recording":
-            self._stop_pulse()
-        self._start_bar()
-
-        # Окно уже на экране — его не переставляем: показанное раз окно не
-        # перепоказывается и не мелькает на каждом шаге хода. Рисунок дошлём
-        # без перестановки, иначе сброс долей ждал бы конца хода.
-        if self._window_shown:
-            self._window.update_idletasks()
-            self._window.update()
-        else:
+        if not self._window_shown:
+            # Сперва показать окно, потом завести мигание: спрятанная панель
+            # мигание не ведёт, и таймер, заведённый раньше показа, тут же
+            # встал бы сам.
             self._render()
             self._present()
+            # Доли прошлого хода на экране не нужны: полоса начинается с
+            # чистой. Здесь второй рисунок, а не в начале: окно пришло на
+            # место со своей высотой, и рисунок того же размера его не зовёт.
+            self._reset_stages(start)
+            self._render()
+        else:
+            # Окно уже на экране — его не перепоказываем: показанное раз окно
+            # не мелькает на каждом шаге хода. Рисунок дошлём без
+            # перестановки, иначе сброс долей ждал бы конца хода.
+            self._render()
+            self._keep_in_work_area()
+            self._window.update_idletasks()
+            self._window.update()
+
+        # Мигание идёт по таймеру в любом состоянии, когда панель видна, — и
+        # на записи, и на распознавании, и на обработке. Раньше мигание шло
+        # только на записи, а на распознавании выхватывалось редкими кадрами
+        # от прихода данных: красный кружок выглядел застывшим.
+        if self._pulse_job is None:
+            self._start_pulse()
+        self._start_bar()
+
+    def _keep_in_work_area(self) -> None:
+        """Держать нижний край панели над панелью задач, не трогая её верх.
+
+        Высота у всех состояний одна, и места окно не меняет. А если человек
+        сам перетащил панель за низ рабочего поля или экран повернулся, то при
+        смене состояния панель поправляется только вверх: от нижнего края
+        рабочего поля, а не вниз.
+        """
+        if self._window is None or self._root is None:
+            return
+        work = self._work_area()
+        if work is None:
+            return
+        width, height = self._size
+        try:
+            x, y = self._window.winfo_x(), self._window.winfo_y()
+        except tk.TclError:
+            return
+        bottom = work[3]
+        top = work[1]
+        wanted = max(top, bottom - height - self._spec(_DRAG_BORDER))
+        if y > wanted:
+            self._window.geometry(f"+{x}+{wanted}")
+            self._shown_box = (x, wanted, width, height)
+        elif self._shown_box is None:
+            self._shown_box = (x, y, width, height)
 
     def _present(self) -> None:
         """Вывести окно на экран готовым: размер, место, без рамки, с рисунком.
@@ -2435,6 +3042,9 @@ class _TkStatusPanel:
             self._window.overrideredirect(True)
         except tk.TclError:
             pass
+        # Сначала размер, потом край рабочего поля: иначе край считался бы по
+        # старой высоте, а панель встала бы не на место.
+        self._window.update_idletasks()
         self._glass.reapply()
         self._reposition()
         # Рисунок — до показа: тогда окно выходит сразу с панелью нужного
