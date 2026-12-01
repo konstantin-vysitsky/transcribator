@@ -193,8 +193,10 @@ class TrayApp:
             on_abort=self._handle_abort,
             on_stop_recording=self._handle_stop_recording,
             on_toggle_ai=self._handle_toggle_ai,
-            # Окно промпта открывается долгим нажатием на ползунок
-            # «Обработка ИИ»: пункта в меню трея больше нет.
+            # Окно промпта открывается из подменю «Обработка через ИИ»
+            # (и по Esc, пока панель на экране). С панели вход пропал вместе с
+            # ползунком «Обработка ИИ», а на первом уровне пункт просили не
+            # показывать.
             on_edit_prompt=self.open_prompt_editor,
             ai_enabled=self._ai_enabled,
             ai_ready=bool(str(cfg.get("ai_api_key", "")).strip()),
@@ -483,6 +485,9 @@ class TrayApp:
             ),
             # Включение обработки — подменю с двумя переключателями, как
             # «Режим клавиши»: галочка-вкл/выкл не говорила, что за галочка.
+            # Текст промпта — здесь же: с панели вход пропал вместе с
+            # ползунком «Обработка ИИ», а на первом уровне пункт просили не
+            # показывать. Без этой строки окно промпта осталось бы недоступно.
             pystray.MenuItem(
                 "Обработка через ИИ",
                 pystray.Menu(
@@ -498,6 +503,8 @@ class TrayApp:
                         checked=lambda _item: not self._ai_enabled,
                         radio=True,
                     ),
+                    pystray.Menu.SEPARATOR,
+                    pystray.MenuItem("Промпт обработки…", self._edit_prompt),
                 ),
             ),
             pystray.MenuItem(

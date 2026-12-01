@@ -239,13 +239,21 @@ def test_tray_menu() -> None:
     ai_item = next(item for item in menu.items if str(item.text) == "Обработка через ИИ")
     check("у обработки подменю, а не галочка", isinstance(ai_item.submenu, pystray.Menu))
     ai_labels = [str(i.text) for i in ai_item.submenu.items]
+    # В подменю два переключателя и вход в окно промпта: с панели вход пропал
+    # вместе с ползунком «Обработка ИИ», а на первом уровне пункт просили не
+    # показывать. Переключатели отделены от входа разделителем.
+    switches = [i for i in ai_item.submenu.items if str(i.text) in ("Включена", "Выключена")]
     print(f"       обработка: {ai_labels}")
-    check("в подменю два переключателя", ai_labels == ["Включена", "Выключена"], ai_labels)
+    check(
+        "в подменю два переключателя и вход в промпт",
+        ai_labels[:2] == ["Включена", "Выключена"] and "Промпт обработки…" in ai_labels,
+        ai_labels,
+    )
     check(
         "переключатели не галочки, а радиокнопки",
-        all(getattr(i, "radio", False) for i in ai_item.submenu.items),
+        len(switches) == 2 and all(getattr(i, "radio", False) for i in switches),
     )
-    checked = [i for i in ai_item.submenu.items if i.checked]
+    checked = [i for i in switches if i.checked]
     check(
         "отмечено «Включена», когда обработка включена",
         [str(i.text) for i in checked] == ["Включена"],
