@@ -90,8 +90,8 @@ class Transcriber:
         model: str = "v3_e2e_rnnt",
         cpu_threads: int = 0,
         remove_fillers_enabled: bool = True,
-        pause_newline_s: float = 3.5,
-        pause_paragraph_s: float = 7.0,
+        pause_newline_s: float = 2.0,
+        pause_paragraph_s: float = 6.0,
     ) -> None:
         self._model_name = model
         self._remove_fillers = remove_fillers_enabled

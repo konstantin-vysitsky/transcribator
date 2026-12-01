@@ -35,8 +35,8 @@ def read(path: Path) -> np.ndarray:
 
 def main() -> int:
     cfg = config.load_config()
-    newline_s = float(cfg.get("pause_newline_s", 3.5))
-    paragraph_s = float(cfg.get("pause_paragraph_s", 7.0))
+    newline_s = float(cfg.get("pause_newline_s", 2.0))
+    paragraph_s = float(cfg.get("pause_paragraph_s", 6.0))
     if len(sys.argv) > 1:
         paths = [Path(arg) for arg in sys.argv[1:]]
     else:

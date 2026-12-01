@@ -37,8 +37,8 @@ def main() -> int:
     with wave.open(str(SAMPLE), "rb") as wf:
         audio = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
     cfg = config.load_config()
-    newline_s = float(cfg.get("pause_newline_s", 3.5))
-    paragraph_s = float(cfg.get("pause_paragraph_s", 7.0))
+    newline_s = float(cfg.get("pause_newline_s", 2.0))
+    paragraph_s = float(cfg.get("pause_paragraph_s", 6.0))
     print(f"звук: {len(audio) / 16000:.1f} с; пороги: строка {newline_s:g} с, абзац {paragraph_s:g} с")
     print("паузы по звуку:", [length for _a, _b, length in find_pauses(audio, 16000)])
 

@@ -52,8 +52,8 @@ def report(path: Path, newline_s: float, paragraph_s: float) -> None:
 
 def main() -> int:
     cfg = config.load_config()
-    newline_s = float(cfg.get("pause_newline_s", 3.5))
-    paragraph_s = float(cfg.get("pause_paragraph_s", 7.0))
+    newline_s = float(cfg.get("pause_newline_s", 2.0))
+    paragraph_s = float(cfg.get("pause_paragraph_s", 6.0))
     print(f"пороги: строка {newline_s:g} с, абзац {paragraph_s:g} с")
     if len(sys.argv) > 1:
         paths = [Path(arg) for arg in sys.argv[1:]]
