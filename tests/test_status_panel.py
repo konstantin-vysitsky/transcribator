@@ -10,13 +10,17 @@
 распознавание. Что смотрим:
 
 - часы записи идут: «Запись 2 сек» → «Запись 6 сек», подпись меняется;
-- «Автоотправка» стоит на левой половине нижней полосы и при записи, и на
-  распознавании, подпись не срезана, нажатие меняет `skip_auto_enter()`;
+- «Автоотправка» стоит у левого края нижней полосы и при записи, и на
+  распознавании, ширина — по содержимому (не половина полосы), подпись не
+  срезана, нажатие меняет `skip_auto_enter()`;
 - ползунка «Обработка ИИ» на панели нет совсем (`_hit_ai = None`), а код
   обработки жив: `_on_toggle_ai`, `ai_state`, `_ai_text` работают;
 - на распознавании видна полоса хода и мелкая подпись под ней, кадр
   обновляется сам, окно выросло вверх, а низ остался на месте;
-- кружок записи и надпись «Запись — говорите» стоят на одной середине.
+- полоса хода стоит ровно посередине строки состояния, подпись под ней не
+  сидит вплотную, а лоток полосы светлее поля панели;
+- кружок записи стоит на середине строки без хвостов букв: хвост «р» больше
+  не тянет его вниз, к нижней границе надписи.
 
 Снимок панели на распознавании ложится в `tests/panel-transcribing.png`.
 """
@@ -32,7 +36,14 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from dictation.status_panel import _GAP, StatusPanel, _TkStatusPanel  # noqa: E402
+from dictation.status_panel import (  # noqa: E402
+    _DONE_W,
+    _GAP,
+    _TRACK_W,
+    StatusPanel,
+    _TkStatusPanel,
+    mix,
+)
 
 
 class _Panel(_TkStatusPanel):
@@ -167,22 +178,42 @@ def test_live_panel_path() -> None:
             "кадры совпали",
         )
 
-        # --- «Автоотправка»: левая половина, половина полосы ---------------
+        # --- «Автоотправка»: по содержимому, левый край на месте ----------
         lay_rec = panel._layout()
-        half = (lay_rec["content_w"] - panel._spec(_GAP)) // 2
         auto_rec = panel._hit_auto
-        expected_rec = (lay_rec["pad_x"], lay_rec["switch_top"],
-                        lay_rec["pad_x"] + half, lay_rec["switch_top"] + lay_rec["switch_h"])
-        print(f"       плашка автоотправки на записи: {auto_rec}, ожидалось {expected_rec}, "
-              f"половина полосы {half}")
-        check("плашка автоотправки на записи есть", auto_rec == expected_rec, (auto_rec, expected_rec))
-        check("плашка автоотправки — половина полосы, не во всю", auto_rec is not None
-              and (auto_rec[2] - auto_rec[0]) == half and auto_rec[2] < lay_rec["pad_x"] + lay_rec["content_w"],
-              (auto_rec, half))
         texts_now = _texts(panel, root)
         text = next((t for t, _b in texts_now if "Авто" in t), "")
         text_box = next((b for t, b in texts_now if "Авто" in t), None)
-        print(f"       подпись плашки: {text!r} {text_box} при плашке {auto_rec}")
+        print(f"       плашка автоотправки на записи: {auto_rec}, подпись {text!r} {text_box}")
+        check("плашка автоотправки на записи есть", auto_rec is not None, auto_rec)
+        check(
+            "плашка начинается с левого поля панели",
+            auto_rec is not None and auto_rec[0] == lay_rec["pad_x"],
+            auto_rec,
+        )
+        if auto_rec is not None and text_box is not None:
+            spec = panel._spec(1)
+            text_w = text_box[2] - text_box[0]
+            by_content = (spec * 6 + panel._spec(_TRACK_W) + spec * 7
+                          + text_w + spec * 8)
+            half = (lay_rec["content_w"] - spec * 8) // 2
+            print(f"       ширина плашки {auto_rec[2] - auto_rec[0]} при содержимом "
+                  f"{by_content}, половина полосы {half}, подпись {text_w}")
+            check(
+                "плашка по ширине содержимого, а не половина полосы",
+                abs((auto_rec[2] - auto_rec[0]) - by_content) <= 2
+                and (auto_rec[2] - auto_rec[0]) < half,
+                (auto_rec, by_content, half),
+            )
+            check(
+                "отступы в плашке: слева 6, справа 6–10",
+                text_box[0] - auto_rec[0] == spec * 6 + panel._spec(_TRACK_W) + spec * 7
+                and 6 <= auto_rec[2] - text_box[2] <= 10,
+                (auto_rec, text_box),
+            )
+        else:
+            check("плашка по ширине содержимого, а не половина полосы", False, (auto_rec, text_box))
+            check("отступы в плашке: слева 6, справа 6–10", False, (auto_rec, text_box))
         check(
             "подпись «Автоотправка» не срезана краем плашки",
             text == "Автоотправка" and text_box is not None
@@ -193,16 +224,26 @@ def test_live_panel_path() -> None:
         check("надписи про ИИ на записи нет", not any("ИИ" in t for t, _b in texts_now),
               [t for t, _b in texts_now])
 
-        # --- кружок и надпись: одна середина --------------------------------
+        # --- кружок и надпись: середина строки без хвостов -------------------
         dot_box, texts_frame = _ui(root, lambda: (panel._dot_box, list(panel._texts)))
         title_box = next((b for t, b in texts_frame if t == "Запись — говорите"), None)
         title_mid = None if title_box is None else (title_box[1] + title_box[3]) / 2
         dot_mid = None if dot_box is None else (dot_box[1] + dot_box[3]) / 2
-        print(f"       середина надписи y={title_mid}, кружка y={dot_mid}, место кружка {dot_box}")
+        # Середина строки — та же, на которой стоят буквы: середина полосы
+        # хода по раскладке (при записи она не рисуется, но линия та же).
+        line_mid = lay_rec["progress_top"] + lay_rec["progress_h"] / 2
+        print(f"       середина строки y={line_mid}, кружка y={dot_mid}, "
+              f"границы букв {title_box} (середина {title_mid})")
         check(
-            "кружок и надпись стоят на одной середине",
-            title_mid is not None and dot_mid is not None and abs(title_mid - dot_mid) <= 0.5,
-            (title_box, dot_box),
+            "кружок стоит на середине строки без хвостов букв",
+            dot_mid is not None and abs(dot_mid - line_mid) <= 0.5,
+            (dot_box, line_mid),
+        )
+        check(
+            "хвост «р» больше не тянет кружок вниз",
+            dot_mid is not None and title_mid is not None
+            and 1.5 <= title_mid - dot_mid <= 2.5,
+            (title_mid, dot_mid),
         )
 
         # --- нажатие на плашку при записи -----------------------------------
@@ -243,8 +284,9 @@ def test_live_panel_path() -> None:
         time.sleep(0.4)
         lay = panel._layout()
         auto_work = panel._hit_auto
+        auto_w = auto_rec[2] - auto_rec[0] if auto_rec is not None else 0
         expected_work = (lay["pad_x"], lay["switch_top"],
-                         lay["pad_x"] + half, lay["switch_top"] + lay["switch_h"])
+                         lay["pad_x"] + auto_w, lay["switch_top"] + lay["switch_h"])
         print(f"       плашка автоотправки на распознавании: {auto_work}, ожидалось {expected_work}")
         check("«Готово» на распознавании убрано", panel._hit_stop is None, panel._hit_stop)
         check("плашка автоотправки осталась на распознавании", auto_work == expected_work,
@@ -271,19 +313,49 @@ def test_live_panel_path() -> None:
             time.sleep(0.35)
 
         # --- полоса хода и подпись ------------------------------------------
-        bar_y = lay["progress_top"] + lay["progress_h"] // 2
+        bar_top, bar_h = lay["progress_top"], lay["progress_h"]
+        bar_bottom = bar_top + bar_h
+        bar_y = bar_top + bar_h // 2
+        row_top, row_h = lay["status_top"], lay["status_h"]
+        row_bottom = row_top + row_h
         frame = _window_image(window, root)
         point = frame.getpixel((lay["pad_x"] + 30, bar_y))
         print(f"       точка полосы хода ({lay['pad_x'] + 30}, {bar_y}): {point}, "
-              f"полоса {lay['progress_top']}..{lay['progress_top'] + lay['progress_h']}, "
+              f"полоса {bar_top}..{bar_bottom}, строка {row_top}..{row_bottom}, "
               f"подпись с {lay['detail_top']}")
         check("на распознавании видна полоса хода", point[2] - point[0] > 40, point)
+        check(
+            "полоса стоит ровно по середине строки состояния",
+            bar_top >= row_top
+            and bar_top - row_top == row_bottom - bar_bottom,
+            (bar_top, bar_bottom, row_top, row_bottom),
+        )
+        abort_x = panel._hit_abort[0] if panel._hit_abort is not None else 0
+        bar_right = abort_x - panel._spec(_GAP) - panel._spec(_DONE_W)
+        trough = frame.getpixel((bar_right - panel._spec(18), bar_y))
+        field = frame.getpixel((bar_right + panel._spec(12), bar_y))
+        expected = _rgb(mix(str(panel.palette["bar_bg"]), str(panel.palette["border"]), 0.8))
+        print(f"       лоток {trough}, поле панели {field}, ожидалось {expected}")
+        check(
+            "лоток полосы — смешение bar_bg и border на 0,8",
+            all(abs(a - b) <= 3 for a, b in zip(trough, expected)),
+            (trough, expected),
+        )
+        check(
+            "лоток заметно светлее поля панели",
+            _luma(trough) - _luma(field) >= 15,
+            (trough, field),
+        )
         caption = next(((t, b) for t, b in _texts(panel, root) if "сек" in t), None)
         check(
             "мелкая подпись стоит под полосой",
-            caption is not None
-            and caption[1][1] >= lay["progress_top"] + lay["progress_h"],
-            (caption, lay["progress_top"] + lay["progress_h"]),
+            caption is not None and caption[1][1] >= bar_bottom,
+            (caption, bar_bottom),
+        )
+        check(
+            "подпись хода не сидит вплотную к полосе",
+            caption is not None and caption[1][1] - bar_bottom >= 2,
+            (caption, bar_bottom),
         )
         # Кадры идут сами: панель не ждёт вестей о ходе.
         frames_before = panel._pulse_frames
@@ -417,13 +489,18 @@ def test_live_panel_path() -> None:
         # --- снова запись: всё на своих местах -------------------------------
         panel.update("recording")
         _wait_state(panel, "recording")
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline and panel._hit_auto is None:
-            time.sleep(0.05)
-        check("на записи «Готово» снова есть", panel._hit_stop is not None)
+        # Читаем через очередь окна: состояние меняется в начале вести, а
+        # области нажатий и рисунок — в конце той же вести. Снаружи легко
+        # поймать середину и увидеть области прошлого состояния.
+        live = _ui(root, lambda: (panel._hit_stop, panel._hit_auto,
+                                  panel._layout()["switch_top"]))
+        hit_stop, hit_auto, switch_top = live if live is not None else (None, None, 0)
+        print(f"       после возврата в запись: «Готово» {hit_stop is not None}, "
+              f"плашка {hit_auto}, верх полосы {switch_top}")
+        check("на записи «Готово» снова есть", hit_stop is not None)
         check("на записи автоотправка снова на месте",
-              panel._hit_auto is not None and panel._hit_auto[1] == panel._layout()["switch_top"],
-              panel._hit_auto)
+              hit_auto is not None and hit_auto[1] == switch_top,
+              hit_auto)
         check("на записи ИИ на панели по-прежнему нет", panel._hit_ai is None)
 
 
@@ -469,6 +546,17 @@ def _region_light(picture, box) -> float:
     """Доля светлых точек в куске снимка: по ней видно, включена плашка или нет."""
     region = picture.crop((box[0], box[1], box[2], box[3])).convert("L")
     return float((np.asarray(region) > 90).astype(np.float32).mean())
+
+
+def _rgb(color: str) -> tuple[int, int, int]:
+    """Цвет «#rrggbb» тремя числами: с ним сравниваются точки кадра."""
+    value = str(color).lstrip("#")
+    return tuple(int(value[index:index + 2], 16) for index in (0, 2, 4))
+
+
+def _luma(color) -> float:
+    """Светлость точки: по ней видно, насколько лоток светлее поля."""
+    return 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2]
 
 
 
