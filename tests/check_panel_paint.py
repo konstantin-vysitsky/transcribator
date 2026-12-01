@@ -155,13 +155,29 @@ def main() -> int:
             check("панель построила окно", False, "окна или метки нет")
             return 1
 
-        name = in_panel_thread(root, lambda: str(label.cget("image")) or "")
-        names = in_panel_thread(root, lambda: [str(item) for item in root.tk.call("image", "names")])
-        if isinstance(names, Exception):
-            names = []
-        image_w = in_panel_thread(root, lambda: int(root.tk.call("image", "width", name)) if name else -1)
-        image_h = in_panel_thread(root, lambda: int(root.tk.call("image", "height", name)) if name else -1)
-        win_w, win_h = in_panel_thread(root, lambda: (window.winfo_width(), window.winfo_height()))
+        def snapshot() -> tuple[str, list[str], int, int, int, int]:
+            """Имя картинки, имена в Tk и размеры — одним заходом в поток панели.
+
+            Читать по одному вызову нельзя: между ними панель успевает
+            перерисовать кадр, и прошлая картинка уже удалена — проверка
+            получает «image "pyimage38" doesn't exist» и падает не по делу.
+            """
+            current = str(label.cget("image")) or ""
+            known = [str(item) for item in root.tk.call("image", "names")]
+            width, height = (int(root.tk.call("image", "width", current)),
+                             int(root.tk.call("image", "height", current))) if current else (-1, -1)
+            return (current, known, width, height,
+                    int(window.winfo_width()), int(window.winfo_height()))
+
+        live = in_panel_thread(root, snapshot)
+        if isinstance(live, Exception):
+            time.sleep(0.15)
+            live = in_panel_thread(root, snapshot)
+        if isinstance(live, Exception):
+            check("кадр панели прочитан", False, repr(live))
+            name, names, image_w, image_h, win_w, win_h = "", [], -1, -1, 0, 0
+        else:
+            name, names, image_w, image_h, win_w, win_h = live
 
         check("в метке есть картинка", bool(name), f"имя={name!r}")
         check("картинка заведена в Tk под своим именем", name in names,

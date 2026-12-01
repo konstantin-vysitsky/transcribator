@@ -47,8 +47,8 @@ DEFAULTS: dict[str, Any] = {
     # новую строку и сколько — новую строку через пустую (новый абзац).
     # Паузы короче первого порога (вдох, «э-э») новых строк не дают. Ноль
     # у любого порога выключает эту ступень.
-    "pause_newline_s": 3.5,
-    "pause_paragraph_s": 7.0,
+    "pause_newline_s": 2.0,
+    "pause_paragraph_s": 6.0,
 }
 
 # Допустимые модели распознавания. Всё остальное из файла превращается в
@@ -90,8 +90,8 @@ def _clamp(merged: dict[str, Any]) -> dict[str, Any]:
     merged["microphone"] = _normalize_microphone(merged.get("microphone"))
     # Пороги пауз: дробные секунды, не меньше нуля и не больше минуты —
     # дольше человек между мыслями всё равно не молчит.
-    merged["pause_newline_s"] = max(0.0, min(60.0, float(merged.get("pause_newline_s", 3.5))))
-    merged["pause_paragraph_s"] = max(0.0, min(120.0, float(merged.get("pause_paragraph_s", 7.0))))
+    merged["pause_newline_s"] = max(0.0, min(60.0, float(merged.get("pause_newline_s", 2.0))))
+    merged["pause_paragraph_s"] = max(0.0, min(120.0, float(merged.get("pause_paragraph_s", 6.0))))
     recognition = str(merged.get("recognition", "gigaam") or "gigaam").strip().lower()
     merged["recognition"] = recognition if recognition in _RECOGNITION else "gigaam"
     return merged

@@ -8,9 +8,19 @@ import numpy as np
 from dictation import chunking
 from dictation.chunking import format_text, split
 from dictation.cleanup import load_fillers, remove_fillers
-from dictation.pauses import find_pauses, join_parts, piece_bounds, separators
+from dictation.pauses import find_pauses, join_parts, separators
 from dictation.recorder import SAMPLE_RATE
 from transcribe import load_model, transcribe_gigaam
+
+
+# Куски короче этой доли секунды отдельно моделью не читаются: это щелчок или
+# шум, а не фраза. Звук при этом не выбрасывается — он приклеивается к
+# соседнему куску, чтобы слово не потерялось.
+MIN_PIECE_S = 0.5
+
+# Разрезы ближе этого расстояния друг к другу считаются одним: пауза даёт
+# один разрез, и предел длины рядом с ней не должен резать второй раз.
+MIN_CUT_GAP_S = 0.25
 
 
 # Громкость, при которой модель понимает речь. Громкая запись пиковой
@@ -139,16 +149,18 @@ class Transcriber:
         `on_progress` получает (готово кусков, всего кусков): на длинной
         диктовке это единственный признак, что работа идёт, а не зависла.
 
-        Между кусками ставятся строки и абзацы по паузам в речи: куски
-        режутся по времени, а паузы — по человеку, и совпадают они редко.
+        Режется не только по пределу длины, но и по паузам человека: разрез
+        ставится в середину паузы, и на её месте в тексте встаёт новая строка
+        или абзац. Так разбивка видна на любой диктовке, а не только на стыке
+        30-секундных кусков, как было раньше.
         """
         with self._lock:
             if not len(audio):
                 return ''
             # Текст строчными буквами возвращает сама модель, поэтому
-            # предложения собираются внутри куска (см. ormat_text), а
+            # предложения собираются внутри куска (см. `format_text`), а
             # между кусками ставятся строки и абзацы по паузам.
-            pieces = self._split(audio)
+            pieces, seps = self._split_detail(audio)
             parts: list[str] = []
             total = len(pieces)
             for index, piece in enumerate(pieces, start=1):
@@ -160,77 +172,153 @@ class Transcriber:
                         on_progress(index, total)
                     except Exception:
                         pass
-            seps = self._separators(audio, pieces)
             joined = format_text(join_parts(parts, seps))
             return self._postprocess(joined)
 
     def _split(self, audio: np.ndarray) -> list[np.ndarray]:
-        """Куски записи для модели.
+        """Куски записи для модели, без разделителей.
 
-        Нарезка та же, что была: куски до тридцати секунд по самому тихому
-        месту. Пауза видна, только если она кончилась внутри куска: паузу
-        на стыке кусков не видит ни нарезка, ни модель, и такие паузы
-        ложатся в журнал строкой `pauses`. Опыт с нарезкой под паузы
-        (куски по двадцать секунд, короткий хвост переезжает в предыдущий
-        кусок) описан в README: длинный кусок распознаётся быстрее, но
-        текст на нём хуже, поэтому оставлена прежняя нарезка.
+        Оставлено для прежних зовов (`tests/check_long_transcribe.py`):
+        разделители считаются в `_split_detail`, а здесь только звук.
+        """
+        pieces, _seps = self._split_detail(audio)
+        return pieces
+
+    def _split_detail(self, audio: np.ndarray) -> tuple[list[np.ndarray], list[str]]:
+        """Куски и разделители между ними: режем по паузам и по пределу длины.
+
+        Разрез помнит, из-за чего он: пауза (и сколько её секунд) или предел
+        длины куска. Разделитель ставится только от паузы: 2 с — новая строка,
+        6 с — новый абзац; у предела длины — обычный пробел.
+
+        Пороги выключены — разбивки нет, нарезка прежняя.
         """
         pieces = chunking.split(audio, SAMPLE_RATE)
         if not pieces:
-            return []
+            return [], []
         if self.pause_newline_s <= 0 and self.pause_paragraph_s <= 0:
-            return pieces
-        return chunking.merge_pieces(pieces, SAMPLE_RATE)
-
-    def _separators(self, audio: np.ndarray, pieces: list[np.ndarray]) -> list[str]:
-        """Чем кончается каждый кусок, кроме последнего: '', '\\n' или '\\n\\n'.
-
-        Пороги выключены — разделителей нет. Иначе на каждый стык кусков
-        пускается окно вокруг стыка: пауза может быть только там, а тишину
-        по всей записи искать не нужно — стыков немного.
-        """
-        if self.pause_newline_s <= 0 and self.pause_paragraph_s <= 0:
-            return [""] * (len(pieces) - 1)
-        bounds = piece_bounds(pieces)
-        reach = int((self.pause_paragraph_s + 1.0) * SAMPLE_RATE)
-        gaps: list[float] = []
-        for (_start_a, end_a), (start_b, _end_b) in zip(bounds, bounds[1:]):
-            window_start = max(0, end_a - reach)
-            window_end = min(len(audio), start_b + reach)
-            local = find_pauses(audio[window_start:window_end], SAMPLE_RATE)
-            # Пауза по стыку: она начинается до конца одного куска и
-            # кончается после начала другого. Ищу в окне, а не по всей
-            # записи: пауза мимо стыка на текст не влияет.
-            gaps.append(_overlap_pause(local, window_start, end_a, start_b))
+            return pieces, [""] * (len(pieces) - 1)
+        cuts = self._cuts(audio, pieces)
+        cut_pieces, seps = _cut_at(audio, cuts)
         _log_pauses(
-            f"паузы на стыках кусков ({self._model_name}): "
+            f"разрывы по паузам ({self._model_name}): "
             + (
                 ", ".join(
-                    f"{end / SAMPLE_RATE:.1f} с — пауза {gap:.1f} с"
-                    for (_start, end), gap in zip(bounds, gaps)
-                    if gap > 0
+                    f"{position / SAMPLE_RATE:.1f} с — "
+                    + ("предел длины" if not sep else
+                       ("новый абзац" if sep == "\n\n" else "новая строка"))
+                    for position, sep in cuts
                 )
-                or "ни одной"
+                or "ни одного"
             )
         )
-        return separators(gaps, self.pause_newline_s, self.pause_paragraph_s)
+        return _glue_tiny(cut_pieces, seps)
+
+    def _cuts(self, audio: np.ndarray, pieces: list[np.ndarray]) -> list[tuple[int, str]]:
+        """Где резать запись и чем кончится каждый разрез.
+
+        Два вида разрезов: предел длины (границы прежней нарезки на куски до
+        тридцати секунд, по самому тихому месту) и паузы человека. Пауза
+        важнее: если рядом с ней оказался предел длины, разрез остаётся один —
+        по паузе, вместе с её разделителем.
+        """
+        cuts: list[tuple[int, str]] = []
+        # Самый слабый из включённых порогов: по нему режем, а какой
+        # разделитель поставить — решают оба порога.
+        cut_s = min(value for value in (self.pause_newline_s, self.pause_paragraph_s)
+                    if value > 0)
+        pauses = find_pauses(audio, SAMPLE_RATE, min_pause_s=cut_s)
+        # Предел длины, который лёг внутрь паузы, не нужен: пауза уже режет
+        # запись посередине, и второй разрез рядом дал бы кусок из тишины.
+        # Края паузы считаются её частью с запасом: нарезка ставит разрез в
+        # самое тихое место, и он попадает ровно на начало паузы.
+        grace = int(0.3 * SAMPLE_RATE)
+        offset = 0
+        for piece in pieces[:-1]:
+            offset += len(piece)
+            inside = any(
+                int(start * SAMPLE_RATE) - grace < offset
+                < int(end * SAMPLE_RATE) + grace
+                for start, end, _length in pauses
+            )
+            if not inside:
+                cuts.append((offset, ""))
+        for start, end, length in pauses:
+            position = int((start + end) / 2 * SAMPLE_RATE)
+            cuts.append((position, separators([length], self.pause_newline_s,
+                                              self.pause_paragraph_s)[0]))
+        cuts.sort()
+        # Близкие разрезы сливаются в один: пауза и предел длины рядом — один
+        # разрез, и разделитель у него от паузы (он сильнее пробела).
+        merged: list[tuple[int, str]] = []
+        gap = int(MIN_CUT_GAP_S * SAMPLE_RATE)
+        for position, sep in cuts:
+            if merged and position - merged[-1][0] < gap:
+                if len(sep) > len(merged[-1][1]):
+                    merged[-1] = (merged[-1][0], sep)
+                continue
+            merged.append((position, sep))
+        return merged
 
 
-def _overlap_pause(
-    local: list[tuple[float, float, float]],
-    window_start: int,
-    end_a: int,
-    start_b: int,
-) -> float:
-    """Пауза по стыку двух кусков: начинается до его конца, кончается после.
+def _cut_at(audio: np.ndarray, cuts: list[tuple[int, str]]) -> tuple[list[np.ndarray], list[str]]:
+    """Разрезать запись по местам разрезов. `seps[i]` — конец куска `i`.
 
-    Ищется в окне вокруг стыка: находка длиной «ноль» — это стык внутри
-    речи, а не пауза.
+    Межкусок длиной в ноль не заводится: два разреза рядом дают один кусок,
+    а не пустой.
     """
-    best = 0.0
-    for begin, finish, length in local:
-        begin_count = window_start + begin * SAMPLE_RATE
-        finish_count = window_start + finish * SAMPLE_RATE
-        if finish_count >= end_a - SAMPLE_RATE * 0.3 and begin_count <= start_b + SAMPLE_RATE * 0.3:
-            best = max(best, length)
-    return best
+    pieces: list[np.ndarray] = []
+    seps: list[str] = []
+    last = 0
+    for position, sep in cuts:
+        position = max(last + 1, min(len(audio), int(position)))
+        if position <= last or position >= len(audio):
+            # Разрез в самом начале или в самом конце записи: куска не даёт.
+            continue
+        pieces.append(audio[last:position])
+        seps.append(sep)
+        last = position
+    if last < len(audio):
+        pieces.append(audio[last:])
+    elif seps:
+        # Последний разрез лёг в самый конец: разделитель после него ни к
+        # чему — за ним ничего не сказано.
+        seps.pop()
+    return pieces, seps
+
+
+def _glue_tiny(pieces: list[np.ndarray], seps: list[str]) -> tuple[list[np.ndarray], list[str]]:
+    """Приклеить куски короче `MIN_PIECE_S` к соседнему, не теряя разделитель.
+
+    Щелчок или шум отдельной фразой модель не читает, а свою строку он бы
+    съел. Поэтому обрывок звука уходит в следующий кусок: разрез перед ним и
+    его разделитель остаются на месте, и пауза человека всё равно даёт новую
+    строку. Последний такой обрывок приклеивается к предыдущему куску, потому
+    что за ним текста уже нет.
+    """
+    limit = int(MIN_PIECE_S * SAMPLE_RATE)
+    blocks = [
+        (piece, seps[index] if index < len(seps) else "")
+        for index, piece in enumerate(pieces)
+    ]
+    index = 0
+    while len(blocks) > 1 and index < len(blocks):
+        piece, _sep = blocks[index]
+        if len(piece) >= limit:
+            index += 1
+            continue
+        if index + 1 < len(blocks):
+            # Приклеить к следующему: разрез перед обрывком и его разделитель
+            # остаются, поэтому пауза перед обрывком не пропадает.
+            next_piece, next_sep = blocks[index + 1]
+            blocks[index + 1] = (np.concatenate([piece, next_piece]), next_sep)
+            del blocks[index]
+        else:
+            # Обрывок в конце: уходит в предыдущий кусок, разделитель перед
+            # ним пропадает — за обрывком ничего не сказано.
+            previous_piece, previous_sep = blocks[index - 1]
+            blocks[index - 1] = (np.concatenate([previous_piece, piece]), previous_sep)
+            del blocks[index]
+    out_pieces = [piece for piece, _sep in blocks]
+    out_seps = [sep for _piece, sep in blocks][:-1]
+    return out_pieces, out_seps

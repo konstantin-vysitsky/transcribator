@@ -16,9 +16,11 @@
 - ползунка «Обработка ИИ» на панели нет совсем (`_hit_ai = None`), а код
   обработки жив: `_on_toggle_ai`, `ai_state`, `_ai_text` работают;
 - на распознавании видна полоса хода и мелкая подпись под ней, кадр
-  обновляется сам, окно выросло вверх, а низ остался на месте;
-- полоса хода стоит ровно посередине строки состояния, подпись под ней не
-  сидит вплотную, а лоток полосы светлее поля панели;
+  обновляется сам, высота окна та же, что при записи, и окно не
+  переставляется;
+- полоса хода стоит на одной линии с крестиком и «Готово», подпись под ней
+  не сидит вплотную, а лоток полосы светлее поля панели;
+- черта над плашкой «Автоотправка» есть и при записи, и на распознавании;
 - кружок записи стоит на середине строки без хвостов букв: хвост «р» больше
   не тянет его вниз, к нижней границе надписи.
 
@@ -127,7 +129,7 @@ def _silence(seconds: float) -> np.ndarray:
     return np.zeros(int(seconds * _SR), dtype=np.float32)
 
 
-def test_live_panel_path() -> None:
+def live_panel_path() -> None:
     """Живой путь панели: запись, распознавание, автоотправка, часы, полоса.
 
     Панель собирается и зовётся так же, как её собирает `dictation/main.py`:
@@ -324,11 +326,23 @@ def test_live_panel_path() -> None:
               f"полоса {bar_top}..{bar_bottom}, строка {row_top}..{row_bottom}, "
               f"подпись с {lay['detail_top']}")
         check("на распознавании видна полоса хода", point[2] - point[0] > 40, point)
+        # Полоса стоит на линии кнопок: её середина — середина крестика. Это
+        # одно и то же место при записи, на распознавании и при обработке.
+        abort = panel._hit_abort
+        abort_mid = None if abort is None else (abort[1] + abort[3]) / 2
+        bar_mid = bar_top + bar_h / 2
+        rec_mid = lay_rec["progress_top"] + lay_rec["progress_h"] / 2
+        print(f"       середина полосы на работе {bar_mid}, на записи {rec_mid}, "
+              f"крестика {abort_mid}, полоса {bar_top}..{bar_bottom}")
         check(
-            "полоса стоит ровно по середине строки состояния",
-            bar_top >= row_top
-            and bar_top - row_top == row_bottom - bar_bottom,
-            (bar_top, bar_bottom, row_top, row_bottom),
+            "полоса стоит на одной линии с крестиком",
+            abort_mid is not None and abs(bar_mid - abort_mid) <= 0.5,
+            (bar_mid, abort_mid),
+        )
+        check(
+            "полоса на одном и том же месте при записи и на распознавании",
+            abs(bar_mid - rec_mid) <= 0.5 and bar_top == lay_rec["progress_top"],
+            (lay_rec["progress_top"], bar_top),
         )
         abort_x = panel._hit_abort[0] if panel._hit_abort is not None else 0
         bar_right = abort_x - panel._spec(_GAP) - panel._spec(_DONE_W)
@@ -363,7 +377,7 @@ def test_live_panel_path() -> None:
         check("на распознавании кадры идут сами", panel._pulse_frames > frames_before,
               (frames_before, panel._pulse_frames))
 
-        # --- высота окна: 130/142, растёт вверх -----------------------------
+        # --- высота окна: одна на записи, распознавании и обработке ---------
         work_size = _ui(root, lambda: (window.winfo_width(), window.winfo_height()))
         work_place = _ui(root, lambda: (window.winfo_rootx(), window.winfo_rooty(),
                                         window.winfo_width(), window.winfo_height()))
@@ -373,10 +387,36 @@ def test_live_panel_path() -> None:
               (record_size, lay_rec["bottom"]))
         check("высота окна на распознавании как в раскладке", work_size[1] == lay["bottom"],
               (work_size, lay["bottom"]))
-        check("окно выросло вверх, а низ остался на месте",
-              work_place[1] + work_place[3] == record_place[1] + record_place[3]
-              and work_place[3] - record_place[3] == panel._spec(12),
-              (record_place, work_place))
+        check("высота окна одна на записи и на распознавании",
+              work_size[1] == record_size[1],
+              (record_size, work_size))
+        # Крестик в панели стоит на том же месте от её верха: окно при показе
+        # может поправиться (его ставит правый нижний угол рабочего поля), но
+        # внутри панели ничего не переезжает.
+        record_abort = panel._hit_abort
+        record_top = record_place[1]
+        work_abort = abort
+        work_top = work_place[1]
+        record_inside = None if record_abort is None else (
+            record_abort[0], record_abort[1] - record_top,
+            record_abort[2], record_abort[3] - record_top)
+        work_inside = None if work_abort is None else (
+            work_abort[0], work_abort[1] - work_top,
+            work_abort[2], work_abort[3] - work_top)
+        print(f"       крестик в панели: на записи {record_inside}, "
+              f"на распознавании {work_inside}")
+        check("крестик стоит на одном месте в панели",
+              record_inside is not None and record_inside == work_inside,
+              (record_inside, work_inside))
+        # Черта над плашкой есть и на распознавании: раньше она была только
+        # при записи.
+        print(f"       черта: на записи {lay_rec['divider_on']} y={lay_rec['divider_y']}, "
+              f"на распознавании {lay['divider_on']} y={lay['divider_y']}")
+        check(
+            "черта есть и на распознавании, и на том же месте",
+            lay["divider_on"] == 1 and lay["divider_y"] == lay_rec["divider_y"],
+            (lay_rec["divider_on"], lay["divider_y"]),
+        )
 
 
         # Обработка отменена на ходу (выключили ИИ посреди очереди абзацев):
@@ -650,13 +690,38 @@ def _window_image(window, root):
     return result["image"]
 
 
+def test_live_panel_in_own_process() -> None:
+    """Живая панель проверяется отдельным процессом.
+
+    В процессе `pytest` панель поднять нельзя: панель живёт в главном потоке
+    без цикла окон, а убрать разговор с Tcl в конце некому — процесс падает
+    на «Tcl_AsyncDelete: async handler deleted by the wrong thread» уже после
+    проверок, и итог теряется. Поэтому этот же файл запускается как отдельная
+    программа (так же проверяются панели в `check_ui.py`), а здесь смотрится
+    только её код возврата.
+    """
+    import os as _os  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+
+    env = dict(_os.environ, PYTHONIOENCODING="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-u", str(Path(__file__).resolve())],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env, timeout=300,
+    )
+    print(result.stdout[-4000:])
+    assert result.returncode == 0, (
+        f"код {result.returncode}\n{result.stdout[-4000:]}\n{result.stderr[-3000:]}"
+    )
+
+
 if __name__ == "__main__":
     # Поля хода — без окна; живая панель — со своим окном Tk.
     test_clear_stages_zeroes_every_bar()
     test_page_reports_empty_bars_after_clear()
     test_other_state_change_clears_bars()
     test_step_change_keeps_bars()
-    test_live_panel_path()
+    live_panel_path()
     print()
     if FAILURES:
         print(f"ПРОВАЛЕНО: {len(FAILURES)}")

@@ -352,8 +352,8 @@ def main() -> None:
             model=cfg["model"],
             cpu_threads=cfg["cpu_threads"],
             remove_fillers_enabled=cfg.get("remove_fillers", True),
-            pause_newline_s=float(cfg.get("pause_newline_s", 3.5)),
-            pause_paragraph_s=float(cfg.get("pause_paragraph_s", 7.0)),
+            pause_newline_s=float(cfg.get("pause_newline_s", 2.0)),
+            pause_paragraph_s=float(cfg.get("pause_paragraph_s", 6.0)),
         )
     else:
         transcriber = None

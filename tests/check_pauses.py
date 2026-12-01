@@ -53,17 +53,21 @@ def phrase(*parts: np.ndarray) -> np.ndarray:
 
 
 def test_thresholds() -> None:
-    """Само правило: какие паузы дают что."""
+    """Само правило: какие паузы дают что. Пороги — из умолчаний проекта."""
     print("пороги:")
-    newline_s, paragraph_s = 3.5, 7.0
+    # Пороги берутся из умолчаний настроек, а не вписаны здесь числом: иначе
+    # проверка переживёт откат порогов и промолчит.
+    newline_s = config.DEFAULTS["pause_newline_s"]
+    paragraph_s = config.DEFAULTS["pause_paragraph_s"]
+    print(f"       из настроек: новая строка {newline_s:g} с, абзац {paragraph_s:g} с")
     cases = [
         (0.5, ""),
         (1.0, ""),
-        (2.0, ""),
-        (3.0, ""),
-        (3.5, "\n"),
-        (4.0, "\n"),
-        (6.9, "\n"),
+        (1.9, ""),
+        (2.0, "\n"),
+        (3.0, "\n"),
+        (5.9, "\n"),
+        (6.0, "\n\n"),
         (7.0, "\n\n"),
         (8.0, "\n\n"),
     ]
@@ -102,11 +106,11 @@ def test_text_by_pauses() -> None:
     print("текст по паузам:")
     cases = [
         (0.5, "Первая мысль вторая мысль", "ничего при паузе 0,5 с"),
-        (3.6, "Первая мысль\nВторая мысль", "новая строка при паузе 3,6 с"),
-        (8.0, "Первая мысль\n\nВторая мысль", "новый абзац при паузе 8 с"),
+        (2.4, "Первая мысль\nВторая мысль", "новая строка при паузе 2,4 с"),
+        (6.5, "Первая мысль\n\nВторая мысль", "новый абзац при паузе 6,5 с"),
     ]
     for gap, expected, name in cases:
-        seps = separators([gap], 3.5, 7.0)
+        seps = separators([gap], 2.0, 6.0)
         text = format_text(join_parts(["первая мысль", "вторая мысль"], seps))
         # Точка на конце предложения — отдельное дело; здесь смотрится
         # только разбивка.
@@ -284,8 +288,8 @@ def test_config_thresholds() -> None:
         config.CONFIG_PATH = Path(tmp.name) / "config.json"
         config.LOCAL_CONFIG_PATH = Path(tmp.name) / "config.local.json"
         fresh = config.load_config()
-        check("новая строка — 3,5 с", fresh["pause_newline_s"] == 3.5, fresh["pause_newline_s"])
-        check("новый абзац — 7 с", fresh["pause_paragraph_s"] == 7.0, fresh["pause_paragraph_s"])
+        check("новая строка — 2 с", fresh["pause_newline_s"] == 2.0, fresh["pause_newline_s"])
+        check("новый абзац — 6 с", fresh["pause_paragraph_s"] == 6.0, fresh["pause_paragraph_s"])
         fresh["pause_newline_s"] = 4.0
         fresh["pause_paragraph_s"] = 9.0
         config.save_config(fresh)
@@ -300,6 +304,123 @@ def test_config_thresholds() -> None:
         tmp.cleanup()
 
 
+def test_cleanup_keeps_breaks() -> None:
+    """Чистка слов-паразитов не съедает переводы строк и абзацы.
+
+    Так было: `remove_fillers` прогонял готовый текст через `\\s+` → пробел,
+    и разбивка по паузам пропадала ещё до вставки. Теперь чистка идёт
+    построчно, а пустая строка между абзацами остаётся.
+    """
+    print("чистка не трогает разбивку:")
+    from dictation.cleanup import remove_fillers
+
+    cases = [
+        ("Первая мысль.\nВторая мысль.", "\n", "строка осталась строкой"),
+        ("Первая мысль.\n\nВторая мысль.", "\n\n", "абзац остался абзацем"),
+        (
+            "Ну вот, э-э, первая мысль.\n\nВторая мысль.",
+            "\n\n",
+            "абзац остался после чистки паразитов",
+        ),
+    ]
+    for text, sep, name in cases:
+        cleaned = remove_fillers(text, ["э-э", "ну вот"])
+        print(f"       {text!r} → {cleaned!r}")
+        check(name, sep in cleaned, repr(cleaned))
+    check(
+        "пустой строки на конце не появилось",
+        not remove_fillers("Мысль.\n\n", ["э"]).endswith("\n"),
+        repr(remove_fillers("Мысль.\n\n", ["э"])),
+    )
+
+
+def _cut_probe():
+    """Transcriber без модели: только нарезка и пороги из настроек."""
+    from dictation import transcriber as transcriber_module
+
+    obj = object.__new__(transcriber_module.Transcriber)
+    obj.pause_newline_s = config.DEFAULTS["pause_newline_s"]
+    obj.pause_paragraph_s = config.DEFAULTS["pause_paragraph_s"]
+    obj._model_name = "проба"
+    return obj
+
+
+def test_cut_by_pauses() -> None:
+    """Пакетный путь: режем запись по паузам, а не только на стыках кусков.
+
+    Нарезка на куски до 30 секунд остаётся, но разрез ставится и в середину
+    каждой паузы человека. Разделитель берётся только от паузы: 2 с — новая
+    строка, 6 с — новый абзац. Предел длины даёт обычный пробел.
+    """
+    print("нарезка пакетного пути по паузам:")
+    obj = _cut_probe()
+    for gap, sep in ((2.4, "\n"), (6.5, "\n\n")):
+        audio = phrase(speech(2.0, 0.12), silence(gap), speech(2.0, 0.12))
+        pieces, seps = obj._split_detail(audio)
+        positions = []
+        offset = 0
+        for piece in pieces[:-1]:
+            offset += len(piece)
+            positions.append(round(offset / SR, 2))
+        print(f"       пауза {gap} с: кусков {len(pieces)}, разрезы {positions}, "
+              f"разделители {seps!r}")
+        check(f"пауза {gap} с даёт {sep!r}", seps == [sep] and len(pieces) == 2, seps)
+        check(
+            f"разрез при паузе {gap} с стоит в её середине",
+            positions and abs(positions[0] - (2.0 + gap / 2)) <= 0.3,
+            positions,
+        )
+
+    # Пауза короче порога разреза не даёт: нарезка та же, что была.
+    audio = phrase(speech(2.0, 0.12), silence(1.0), speech(2.0, 0.12))
+    pieces, seps = obj._split_detail(audio)
+    check("пауза 1,0 с разбивки не даёт", seps == [] and len(pieces) == 1, seps)
+
+    # Пауза в конце: за ней ничего не сказано — пустой строки быть не должно.
+    audio = phrase(speech(2.0, 0.12), silence(3.0))
+    pieces, seps = obj._split_detail(audio)
+    text = format_text(join_parts(["конец"], seps))
+    check("пауза в конце не даёт пустой строки", text == "Конец.", repr(text))
+
+    # Обрывок шума 0,3 с отдельным куском не отдаётся: он приклеен к
+    # соседнему, а разделитель перед ним остался.
+    audio = phrase(
+        speech(2.0, 0.12), silence(2.5), speech(0.3, 0.2), silence(2.5),
+        speech(2.0, 0.12),
+    )
+    pieces, seps = obj._split_detail(audio)
+    lengths = [round(len(piece) / SR, 2) for piece in pieces]
+    print(f"       обрывок 0,3 с: длины кусков {lengths}, разделители {seps!r}")
+    check("кусков короче 0,5 с не осталось", all(length >= 0.5 for length in lengths),
+          lengths)
+    check("паузы вокруг обрывка дали два разделителя", seps == ["\n", "\n"], seps)
+
+    # Разделитель переносится через пустой кусок (тишина), и строки
+    # склеиваются в текст с разбивкой.
+    parts = ["первая мысль", "", "вторая мысль"]
+    text = format_text(join_parts(parts, ["\n", "\n\n"]))
+    check("абзац через пустой кусок остаётся", "\n\n" in text, repr(text))
+
+    # И до вставки текст доезжает с переводами строк.
+    import dictation.paster as paster
+
+    captured: list[str] = []
+    original_copy = paster.pyperclip.copy
+    original_ctrl_v = paster._send_ctrl_v
+    original_restore = paster.restore_foreground_window
+    paster.pyperclip.copy = captured.append
+    paster._send_ctrl_v = lambda: None
+    paster.restore_foreground_window = lambda _hwnd: True
+    try:
+        paster.paste_text("Первая мысль.\n\nВторая мысль.", append_space=False)
+    finally:
+        paster.pyperclip.copy = original_copy
+        paster._send_ctrl_v = original_ctrl_v
+        paster.restore_foreground_window = original_restore
+    check("нарезка доходит до вставки с абзацем",
+          bool(captured) and "\n\n" in captured[0], captured)
+
+
 def main() -> int:
     test_thresholds()
     test_pause_finder()
@@ -310,6 +431,8 @@ def main() -> int:
     test_journal_line()
     test_ai_queue_stops()
     test_config_thresholds()
+    test_cleanup_keeps_breaks()
+    test_cut_by_pauses()
     print()
     if FAILURES:
         print(f"ПРОВАЛЕНО: {len(FAILURES)}")
