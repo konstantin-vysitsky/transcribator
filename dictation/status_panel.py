@@ -474,8 +474,9 @@ def _is_panel_background(widget: tk.Misc, panel: "StatusPanel") -> bool:
     """
     if sys.platform != "win32":
         return False
-    # Ползунка «Автоотправка» на панели больше нет: он остался только в
-    # коде (см. `_auto_enter_btn`), и в списке его не ищем.
+    # Ползунок «Автоотправка» рисуется прямо на рисунке (см. `_switch`), а не
+    # отдельным виджетом, и в этом списке его нет; «Обработка ИИ» осталась в
+    # коде, но на панели её не видно.
     for button in (
         getattr(panel, "_stop_btn", None),
         getattr(panel, "_abort_btn", None),
@@ -815,10 +816,12 @@ class _TkStatusPanel:
         # Границы нажатий в точках экрана: по ним определяем, куда пришёл клик.
         self._hit_stop: tuple[int, int, int, int] | None = None
         self._hit_abort: tuple[int, int, int, int] | None = None
-        # Ползунка «Автоотправка» на панели больше нет: человек им не
-        # пользуется, и он убран с глаз. Настройка осталась в `config.json`
-        # (`paste_auto_enter`), а «здесь и сейчас» её снимает крестик.
+        # «Автоотправка» — плашка на левой половине нижней полосы: во всех
+        # видимых состояниях, включая распознавание, чтобы её можно было
+        # включить или выключить на ходу.
         self._hit_auto: tuple[int, int, int, int] | None = None
+        # Ползунка «Обработка ИИ» на панели нет: его просили убрать. Код
+        # обработки жив (`_ai_btn`), поэтому здесь только пустое место.
         self._hit_ai: tuple[int, int, int, int] | None = None
 
         self._stop_btn = _ButtonState("Готово", "", "", "")
@@ -1167,9 +1170,9 @@ class _TkStatusPanel:
     def _layout(self) -> dict[str, int]:
         """Высоты строк панели в точках экрана: раскладка записи и работы.
 
-        Нижняя полоса с ползунком есть и при записи, и на ходу работы: там
-        остаётся «Обработка ИИ», которым человек решает на ходу, идёт ли
-        текст через модель. «Автоотправки» на панели нет.
+        Нижняя полоса с плашкой есть и при записи, и на ходу работы: там
+        стоит «Автоотправка», и человек решает на ходу, ставить ли Enter после
+        текста. Ползунка «Обработка ИИ» на панели нет — он остался в коде.
 
         Высота окна зависит от состояния, и это сделано нарочно. При записи
         подпись хода видна («Запись 12 сек»), поэтому пустого места под неё
@@ -1356,29 +1359,33 @@ class _TkStatusPanel:
         # распознавания на её месте — полоса хода с подписью. Место одно и то
         # же, поэтому окно не меняет высоту и не переставляется.
         cx = px
-        cy = lay["status_cy"]
-        self._dot_box = None
-        if self._state == "recording":
-            # Кружок записи рисуется прямо на рисунке, в центре строки, где и
-            # подпись: центру строки подчиняются все окружности кружка.
-            slot = self._spec(_DOT_SLOT)
-            self._dot_box = self._draw_dot(d, px + slot // 2, cy)
-            cx = px + slot + self._spec(4)
-        # «Готово» стоит в верхней половине строки, там же, где полоса хода:
-        # обе занимают одну и ту же строку по высоте. Крестик — по середине
-        # всей строки.
+        # «Готово» и «Запись — говорите» стоят в верхней половине строки, там
+        # же, где полоса хода: обе занимают одну и ту же строку по высоте.
+        # Крестик — по середине всей строки.
         done_cy = lay["progress_top"] + lay["progress_h"] // 2
         done_h = min(self._spec(_DONE_H), lay["progress_h"] + 2 * self._spec(_STAGE_CLEAR))
         title = "Запись — говорите" if self._state == "recording" else ""
+        # Середина строки с надписью: у кружка записи и у букв она одна.
+        # Раньше кружок шёл по середине строки состояния (37 точек) и выходил
+        # на 3 точки ниже букв (34) — это человек и видел. Середина считается
+        # по тем же границам букв, по каким проверки меряют надпись.
+        dot_cy = lay["status_cy"]
+        if title:
+            _l, text_top, _r, text_bottom = fonts.title[0].getbbox(title, anchor="lm")
+            dot_cy = int(round(done_cy + (text_top + text_bottom) / (2 * s)))
+        self._dot_box = None
+        if self._state == "recording":
+            # Кружок записи рисуется прямо на рисунке: ореол и волны считаются
+            # от той же середины, что и буквы надписи.
+            slot = self._spec(_DOT_SLOT)
+            self._dot_box = self._draw_dot(d, px + slot // 2, dot_cy)
+            cx = px + slot + self._spec(4)
         # Подпись записи: место за названием и до «Готово». Оба текста стоят
         # в одной строке и не наезжают друг на друга.
         record_caption: tuple[str, int] | None = None
         if title:
             inner_right = (w - px - self._spec(_ABORT) - self._spec(_GAP)
                            - self._spec(_DONE_W))
-            # Место кружка: от левого поля до начала подписи. Кайма кружка
-            # остаётся внутри, иначе её задевает угол подписи.
-            self._dot_box = (px, lay["status_top"], cx, lay["status_top"] + lay["status_h"])
             title_w = int(fonts.title[0].getlength(title) / s) + 1
             title_left = cx
             title_right = title_left + title_w
@@ -1406,17 +1413,18 @@ class _TkStatusPanel:
 
         # Ход работы: полоса на месте строки, под ней подпись «распознаю…».
         # При записи хода нет: там своя подпись «Запись 12 сек», она стоит в
-        # этой же строке рядом с названием.
-        if self._state in ("transcribing", "processing"):
+        # этой же строке рядом с названием. Полоса рисуется в любом рабочем
+        # состоянии, а не только в двух названных: если однажды появится
+        # третье, панель не останется с одной плашкой внизу.
+        if self._state not in ("idle", "recording"):
             # Полоса кончается там же, где при записи начиналось «Готово»:
             # одинаковый отступ справа и в обоих состояниях одно место.
             right = ax - self._spec(_GAP) - self._spec(_DONE_W)
-            if self._state != "recording":
-                self._draw_status_progress(
-                    d, lay, px, right,
-                    lay["progress_top"], lay["progress_h"],
-                    lay["detail_top"],
-                )
+            self._draw_status_progress(
+                d, lay, px, right,
+                lay["progress_top"], lay["progress_h"],
+                lay["detail_top"],
+            )
 
         if self._state == "recording":
             dx = ax - self._spec(_GAP) - self._spec(_DONE_W)
@@ -1432,39 +1440,30 @@ class _TkStatusPanel:
             # нечего, остаётся крестик — им работу отменяют.
             self._hit_stop = None
 
-        # Ползунок внизу — «Обработка ИИ» — на месте в любом состоянии, когда
-        # панель видна. При записи он ровно такой же, как был всегда: во всю
-        # ширину панели, 34 точки высотой, 12 точек под чертой, тот же
-        # ползунок и та же надпись. На распознавании окно выросло вверх, и
-        # ползунок вместе с чертой ушёл на эти же точки вверх — так его низ
-        # стоит на одном месте с записью.
-        # Второго ползунка «Автоотправки» на панели нет: его просили убрать, и
-        # плашка одна на всю ширину, а не половинкой.
+        # Нижняя полоса: «Автоотправка» на левой половине, во всех видимых
+        # состояниях — при записи, распознавании и обработке. Плашка ровно в
+        # половину полосы: во всю ширину её просили не растягивать. Место —
+        # левая половина, где она стояла исторически (коммит 06b4264).
+        # Нажатие меняет `skip_auto_enter()`, и тумблер рисуется тут же,
+        # поэтому включить или выключить её можно и на ходу: «передумал или
+        # не успел включить».
+        #
+        # Ползунка «Обработка ИИ» на панели больше нет: человек сказал, что
+        # обработка через модель ему не нужна нигде, и просил убрать
+        # переключатель с панели. Код обработки жив (`_ai_btn`, `_ai_text`,
+        # `_on_toggle_ai`, `ai_state`, ступени и полосы ИИ): вернуть плашку —
+        # одна правка здесь. Нажимать в полосе у ИИ нечего, поэтому
+        # `_hit_ai` в любом состоянии пуст.
+        self._hit_ai = None
+        self._bottom_ai_only = False
         self._hit_auto = None
         if self._state != "idle":
+            # В простое панель спрятана: плашки нет, и нажимать нечего.
             top = lay["switch_top"]
             sh = lay["switch_h"]
-            # Плашка «Обработка ИИ» — половина ширины, как был ползунок до
-            # правки: во всю ширину он выходил растянутым. Стоит она на правой
-            # половине, где стояла всегда; левая свободна — «Автоотправки» на
-            # панели больше нет.
             half = (lay["content_w"] - self._spec(_GAP)) // 2
-            left = px + half + self._spec(_GAP)
-            self._hit_ai = (left, top, left + half, top + sh)
-            self._bottom_ai_only = False
-            self._switch(d, self._hit_ai, self._ai_btn, top, sh)
-        else:
-            # В простое панель спрятана: ползунка нет, и нажимать нечего.
-            self._hit_ai = None
-            self._bottom_ai_only = False
-
-        # Метка предупреждения о ключе. Надпись «ИИ не настроен» уже стоит
-        # на самом ползунке; золотая кромка говорит о ней, не занимая строку.
-        if not self._ai_ready and self._hit_ai is not None:
-            box = self._hit_ai
-            _rounded(d, (box[0] * s, box[1] * s, box[2] * s, box[3] * s),
-                     (lay["switch_h"] * s) // 2,
-                     outline=str(pal.get("accent_left", "#d6a84a")), width=max(1, s))
+            self._hit_auto = (px, top, px + half, top + sh)
+            self._switch(d, self._hit_auto, self._auto_enter_btn, top, sh)
 
         # Строку подвала подписи закрашивает `_caption_frame`: у него в руках
         # и подпись, и место под неё. Здесь только рисунок корпуса.
@@ -1749,7 +1748,9 @@ class _TkStatusPanel:
         s = self._ss
         pal = self._palette
         fonts = self._fonts
-        caption_color = mix(str(pal["title"]), str(pal["bg"]), 0.45)
+        # Подпись хода: чуть светлее половины, чтобы читалась на тёмном поле.
+        # Раньше она сливалась с панелью, и полосу с подписью было не видно.
+        caption_color = mix(str(pal["title"]), str(pal["bg"]), 0.35)
         if self._state == "processing":
             value = self._ai_shown if self._ai_shown > 0 else self._shown
             failed = self._ai_result is False
@@ -1784,7 +1785,7 @@ class _TkStatusPanel:
         # кончается раньше. Слишком длинная подпись ужимается по словам, а не
         # обрезается посреди слова.
         text = self._detail or ("распознаю…" if self._state == "transcribing" else "обрабатываю…")
-        color = mix(str(pal["title"]), str(pal["bg"]), 0.45)
+        color = caption_color
         limit = right - left - self._spec(_ABORT) + self._spec(4)
         face = fonts.small[0]
         self._caption_text = self._fit(face, text, max(self._spec(40), limit) * s)
@@ -1856,11 +1857,16 @@ class _TkStatusPanel:
         # долей выходит с прозрачной жилой под верхней гранью на всю длину
         # полосы, и она видна клетчатой полосой.
         radius = height * s // 2
+        # Лоток: чуть светлее поля корпуса, иначе пустая часть полосы сливается
+        # с панелью, и ход виден одной короткой заливкой — человек говорит
+        # «прогресс бара нету». Тот же цвет у обоих концов: лоток читается
+        # полосой целиком, а заливка — тем, что по ней уже прошло.
+        trough = mix(str(pal["bar_bg"]), str(pal["border"]), 0.55)
         _rounded(d, (bar_x * s, top * s, (bar_x + bar_w) * s, (top + height) * s),
-                 radius, fill=str(pal["bar_bg"]))
+                 radius, fill=trough)
         d.rectangle((bar_x * s, (top + 1) * s, (bar_x + bar_w) * s,
                      (top + height - 1) * s),
-                    fill=str(pal["bar_bg"]))
+                    fill=trough)
         fill_w = max(height, frac * bar_w) if frac > 0 else 0.0
         bar_color = self._doc_color() if doc else self._bar_color(
             fraction=frac, done=done, failed=failed)
@@ -2239,7 +2245,7 @@ class _TkStatusPanel:
         Если подписи нет, строки нет и закрашивать нечего: при записи подпись
         стоит в строке состояния, а окно под пустую строку не держится.
         """
-        if self._state not in ("transcribing", "processing"):
+        if self._state in ("idle", "recording"):
             return
         s = self._ss
         w = self._spec(_PANEL_W)
@@ -2369,11 +2375,18 @@ class _TkStatusPanel:
             self._pulse_job = None
             return
         self._pulse_frames += 1
-        self._render()
-        # Следующий кадр — ровно один на круг тика. Раньше он ставился дважды:
-        # и до рисования, и после, — и очередь Tk за секунду набегала
-        # сотнями задач, а панель тикала ими, пока их не разгрузишь.
-        self._pulse_job = self._after(_PULSE_MS, self._tick_pulse) or ""
+        # Следующий кадр ставится даже тогда, когда этот не нарисовался: иначе
+        # одна неудача рисунка гасит мигание до конца запуска, и панель
+        # застывает на последнем кадре. Ошибка при этом не глотается: её
+        # по-прежнему показывает Tk.
+        try:
+            self._render()
+        finally:
+            # Следующий кадр — ровно один на круг тика. Раньше он ставился
+            # дважды: и до рисования, и после, — и очередь Tk за секунду
+            # набегала сотнями задач, а панель тикала ими, пока их не
+            # разгрузишь.
+            self._pulse_job = self._after(_PULSE_MS, self._tick_pulse) or ""
 
     def _stop_pulse(self) -> None:
         """Погасить мигание и снять с очереди Tk его следующий кадр.
@@ -2409,9 +2422,14 @@ class _TkStatusPanel:
         if not self._alive or self._state != "recording" or not self._window_shown:
             return
         caption = self._record_caption()
-        if caption != self._shown_record_caption:
-            self._render()
-        self._record_job = self._after(_REC_TICK_MS, self._tick_record) or ""
+        try:
+            if caption != self._shown_record_caption:
+                self._render()
+        finally:
+            # Часы идут дальше и тогда, когда кадр не нарисовался: иначе
+            # секунды замирают до конца записи. Ошибка рисунка не глотается —
+            # её показывает Tk.
+            self._record_job = self._after(_REC_TICK_MS, self._tick_record) or ""
 
     def _stop_record_clock(self) -> None:
         self._cancel(self._record_job)
@@ -2914,6 +2932,12 @@ class _TkStatusPanel:
         self._clear_stages()
         self._apply_reset_session_ai()
         self._state = "recording"
+        # Начало записи ставится здесь же: за ним видно «Запись N сек». Без
+        # этого живой путь оставался без часов: main.py сперва зовёт
+        # `reset_session()` (а он сразу переводит панель в запись), и только
+        # потом `set_activity("recording")` — а тот видит, что состояние уже
+        # «запись», и начало записи не ставит. Секунды стояли на нуле.
+        self._recording_since = time.monotonic()
         self._render()
 
     def _clear_stages(self) -> None:
@@ -3025,8 +3049,13 @@ class _TkStatusPanel:
         self._shown = near
         if busy:
             self._ai_shown = near
-        self._render()
-        self._bar_job = self._after(_BAR_MS, self._tick_bar) or ""
+        try:
+            self._render()
+        finally:
+            # Ход идёт дальше и тогда, когда кадр не нарисовался: иначе полоса
+            # замирает до следующей вести о доле, а она приходит раз в
+            # полсекунды и только на распознавании.
+            self._bar_job = self._after(_BAR_MS, self._tick_bar) or ""
 
     @staticmethod
     def _step(shown: float, target: float) -> float:
@@ -3112,9 +3141,13 @@ class _TkStatusPanel:
         # берёт их отсюда, а не из прошлой раскладки. Иначе окно пришло бы на
         # место с высотой одного состояния, а рисунок вышел бы другого.
         start = state
-        if state == "recording" and previous != "recording":
-            self._recording_since = time.monotonic()
-        elif state != "recording":
+        if state == "recording":
+            # Часы записи: «Запись N сек» идут от этого мгновения. Если
+            # состояние уже было «запись» (его поставил `reset_session`), а
+            # начала записи нет, оно ставится здесь, а не живёт пустым.
+            if previous != "recording" or self._recording_since is None:
+                self._recording_since = time.monotonic()
+        else:
             self._recording_since = None
 
         if state == "idle":
@@ -3151,8 +3184,13 @@ class _TkStatusPanel:
         if self._pulse_job is None:
             self._start_pulse()
         self._start_bar()
-        # Часы записи: подпись «Запись 12 сек» идёт сама.
-        self._start_record_clock()
+        # Часы записи: подпись «Запись 12 сек» идёт сама, и заводить их надо
+        # только на записи. Иначе на распознавании на каждую весть о доле
+        # ставилась бы задача, которая тут же встаёт.
+        if state == "recording":
+            self._start_record_clock()
+        else:
+            self._stop_record_clock()
 
     def _keep_in_work_area(self) -> None:
         """Держать нижний край панели над панелью задач, не трогая её верх.

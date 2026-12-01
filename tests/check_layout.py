@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import tkinter as tk
 import time
 from pathlib import Path
@@ -36,6 +37,31 @@ def _overlap(box: tuple[int, int, int, int], other: tuple[int, int, int, int]) -
         box[2] <= other[0] or other[2] <= box[0]
         or box[3] <= other[1] or other[3] <= box[1]
     )
+
+
+def _read_texts(panel) -> list[tuple[str, tuple[int, int, int, int]]]:
+    """Прочитать список надписей последнего кадра в потоке панели.
+
+    Панель рисует кадр за кадром в своём потоке, и читать `_texts` снаружи —
+    гонка: список успевает поймать середину рисунка, и проверка видит то
+    надписи прошлого кадра, то пустоту посреди нового. Поэтому чтение идёт
+    через очередь Tk: там рисунок не идёт.
+    """
+    root = panel._root
+    if root is None:
+        return list(panel._texts)
+    done = threading.Event()
+    box: dict = {}
+
+    def wrapper() -> None:
+        try:
+            box["texts"] = list(panel._texts)
+        finally:
+            done.set()
+
+    root.after(0, wrapper)
+    done.wait(timeout=5.0)
+    return box.get("texts", [])
 
 
 def _apply(panel, name: str) -> None:
@@ -271,7 +297,7 @@ def _run_layout(breaker) -> list[str]:
                 _apply(panel, step)
             panel._render()
             time.sleep(0.05)
-            texts = list(panel._texts)
+            texts = _read_texts(panel)
             for index, (text, box) in enumerate(texts):
                 if box[0] < 0 or box[1] < 0 or box[2] > width or box[3] > height:
                     problems.append(f"{name}: «{text}» вышла за окно {box} при {width}x{height}")
@@ -347,7 +373,7 @@ def main(argv: list[str] | None = None) -> int:
                 _apply(panel, step)
             panel._render()
             time.sleep(0.1)
-            texts = list(panel._texts)
+            texts = _read_texts(panel)
             if not texts:
                 problems.append(f"{name}: не нашлось ни одной надписи")
                 continue

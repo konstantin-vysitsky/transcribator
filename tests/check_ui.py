@@ -190,7 +190,7 @@ def test_status_panel() -> None:
     check("панель на встроенной графике", type(panel).__name__ == "_TkStatusPanel", type(panel).__name__)
     check("кнопка ИИ создана", panel._ai_btn is not None)
     check("кнопки промпта на панели нет", not hasattr(panel, "_prompt_btn"))
-    check("ползунка автоотправки на панели нет", panel._hit_auto is None)
+    check("в простое плашки автоотправки нет", panel._hit_auto is None)
     check("кнопка Готово на месте", panel._stop_btn is not None)
     check("кнопка отмены на месте", panel._abort_btn is not None)
 
@@ -249,10 +249,18 @@ def test_status_panel() -> None:
     run_on_ui(lambda: press(panel, "abort", canvas))
     check("крестик доходит до Python", clicks == ["done", "abort"], repr(clicks))
     check("крестик помечает «без автоотправки»", panel.skip_auto_enter())
-    # Ползунка «Автоотправка» на панели больше нет: им человек не
-    # пользуется, и он убран с глаз. Настройка осталась в config.json, а
-    # здесь и сейчас автоотправку снимает только крестик.
-    check("автоотправка не возвращается на панель", panel._hit_auto is None and panel.skip_auto_enter())
+    # Плашка «Автоотправка» на панели есть: ею человек включает и выключает
+    # её сам. Крестик снимает автоотправку только на этот раз, а сама плашка
+    # остаётся на месте и жмётся.
+    auto_box = panel._hit_auto
+    check("плашка автоотправки на записи есть", auto_box is not None, auto_box)
+    if auto_box is not None:
+        run_on_ui(lambda: press(panel, "auto", canvas))
+        check(
+            "нажатие на плашку включает автоотправку обратно",
+            not panel.skip_auto_enter(),
+            panel.skip_auto_enter(),
+        )
 
     run_on_ui(panel._on_toggle_ai)
     check("нажатие кнопки включает обработку", panel.ai_enabled())
@@ -263,17 +271,19 @@ def test_status_panel() -> None:
         button is not None and "вкл" not in button.text and "ИИ" in button.text,
         button.text if button else "",
     )
-    time.sleep(0.3)
+    # Тумблер ходит плавно, шагами по 20 мс; на загруженной машине шаг бывает
+    # длиннее, поэтому ждём конца перехода, а не ровно 0,3 с.
+    progress_on = wait_progress(button, high=True)
     check(
         "ползунок ушёл во включённое",
-        button is not None and button.progress > 0.9,
-        button.progress if button else "",
+        button is not None and progress_on > 0.9,
+        progress_on,
     )
 
     run_on_ui(panel._on_toggle_ai)
     check("повторное нажатие выключает", not panel.ai_enabled())
     check("наружу сказано о выключении", toggles == [True, False], repr(toggles))
-    time.sleep(0.3)
+    progress_off = wait_progress(button, high=False)
     check(
         "надпись говорит про выключенное",
         button is not None and "выкл" in button.text,
@@ -281,8 +291,8 @@ def test_status_panel() -> None:
     )
     check(
         "ползунок ушёл в выключенное",
-        button is not None and button.progress < 0.1,
-        button.progress if button else "",
+        button is not None and progress_off < 0.1,
+        progress_off,
     )
 
     run_on_ui(panel._on_toggle_ai)
@@ -492,8 +502,24 @@ def press(panel: StatusPanel, name: str, canvas) -> None:
     и зовёт свой обработчик. Здесь событие такое же, поэтому проверяется
     настоящий путь нажатия, а не вызов обработчика в обход.
     """
-    box = panel._hit_stop if name == "stop" else panel._hit_abort
+    box = {
+        "stop": panel._hit_stop,
+        "abort": panel._hit_abort,
+        "auto": panel._hit_auto,
+    }[name]
     panel._on_mouse_down(_click(box, canvas))
+
+
+def wait_progress(button, high: bool, timeout: float = 2.0) -> float:
+    """Дождаться конца плавного переключения ползунка и вернуть его долю."""
+    deadline = time.monotonic() + timeout
+    progress = 0.0
+    while time.monotonic() < deadline:
+        progress = float(getattr(button, "progress", 0.0))
+        if (progress > 0.9) if high else (progress < 0.1):
+            return progress
+        time.sleep(0.05)
+    return progress
 
 
 def _click(box: tuple[int, int, int, int] | None, canvas):

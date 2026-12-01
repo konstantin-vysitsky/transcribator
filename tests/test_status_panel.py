@@ -5,9 +5,20 @@
 
 Запуск: `.venv\\Scripts\\python.exe tests\\test_status_panel.py`
 
-Кроме полей проверяется живая панель во время распознавания: нет «Готово»
-и «Говорите…», переключатель «Обработка ИИ» остался и срабатывает, ползунка
-автоотправки нет. Снимок ложится в `tests/panel-transcribing.png`.
+Кроме полей проверяется живая панель, собранная тем же порядком, что в
+`dictation/main.py`: `reset_session()`, `update("recording")`, потом
+распознавание. Что смотрим:
+
+- часы записи идут: «Запись 2 сек» → «Запись 6 сек», подпись меняется;
+- «Автоотправка» стоит на левой половине нижней полосы и при записи, и на
+  распознавании, подпись не срезана, нажатие меняет `skip_auto_enter()`;
+- ползунка «Обработка ИИ» на панели нет совсем (`_hit_ai = None`), а код
+  обработки жив: `_on_toggle_ai`, `ai_state`, `_ai_text` работают;
+- на распознавании видна полоса хода и мелкая подпись под ней, кадр
+  обновляется сам, окно выросло вверх, а низ остался на месте;
+- кружок записи и надпись «Запись — говорите» стоят на одной середине.
+
+Снимок панели на распознавании ложится в `tests/panel-transcribing.png`.
 """
 
 import ctypes
@@ -21,7 +32,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from dictation.status_panel import _LONG_PRESS_S, StatusPanel, _TkStatusPanel  # noqa: E402
+from dictation.status_panel import _GAP, StatusPanel, _TkStatusPanel  # noqa: E402
 
 
 class _Panel(_TkStatusPanel):
@@ -105,156 +116,196 @@ def _silence(seconds: float) -> np.ndarray:
     return np.zeros(int(seconds * _SR), dtype=np.float32)
 
 
-def test_panel_during_transcribing() -> None:
-    """Пока идёт распознавание: нет «Готово», нет «Говорите», есть ИИ и крестик.
+def test_live_panel_path() -> None:
+    """Живой путь панели: запись, распознавание, автоотправка, часы, полоса.
 
-    Пастбище, которое проверка ловит: нижняя полоса с переключателем
-    «Обработка ИИ» раньше пропадала на время распознавания, и человек не
-    мог решить на ходу, идёт ли текст через модель.
+    Панель собирается и зовётся так же, как её собирает `dictation/main.py`:
+    `reset_session()` (он сразу переводит панель в «запись»), затем
+    `set_activity("recording")`, затем распознавание.
     """
-    import ctypes
-    from ctypes import wintypes
-
-    import numpy as np
-
-    from dictation.status_panel import _DONE_W, _GAP, _ABORT
-
-    print("панель во время распознавания:")
+    print("живой путь панели: запись и распознавание:")
     panel = StatusPanel(ai_enabled=False, ai_ready=True)
     root = panel._root
     window = panel._window
     assert root is not None and window is not None
     try:
-        panel.update("transcribing", "12 сек · ~8 сек осталось", 0.42)
-        for _ in range(40):
-            time.sleep(0.05)
-            if panel._hit_ai is not None:
-                break
-        time.sleep(0.4)
-
-        check("«Готово» на время распознавания убрано", panel._hit_stop is None, panel._hit_stop)
-        check("переключатель ИИ остался виден", panel._hit_ai is not None, panel._hit_ai)
-        # Ползунок — плашка на всю ширину и в нижней полосе панели, как и при
-        # записи. Отдельной «полосы на всю ширину» у него больше нет: признак
-        # `_bottom_ai_only` был от прежнего расклада с двумя ползунками.
-        check("ползунка автоотправки на панели нет", panel._hit_auto is None)
-        # Крестик: правый край, в 16 точках от края, 32 точки шириной.
-        # Ползунок «Обработка ИИ» — правая половина полосы, как был до правки:
-        # во всю ширину он выходил растянутым. Правый край у него тот же, что
-        # у полосы, левый — на середине, с отступом между половинами.
-        from dictation.status_panel import _CONTENT_W, _PANEL_PAD_X
-
-        box = panel._hit_ai
-        scale = panel._scale
-        half = ((_CONTENT_W - _GAP) // 2) * scale
-        right = (_PANEL_PAD_X + _CONTENT_W) * scale
-        check(
-            "переключатель внизу на правой половине, не во всю ширину",
-            box is not None
-            and abs(box[2] - right) <= 2
-            and abs((box[2] - box[0]) - half) <= 2,
-            box,
-        )
-        check(
-            "крестик отмены на месте",
-            panel._hit_abort is not None,
-            panel._hit_abort,
-        )
-        check(
-            # Крестик ходит по строке целиком, ползунок — ниже неё: по
-            # вертикали они не смешиваются.
-            "ИИ ниже крестика",
-            box is not None
-            and panel._hit_abort is not None
-            and panel._hit_abort[3] <= box[1],
-            (box, panel._hit_abort),
-        )
-        # Нажатие по ползунку ИИ, как живой клик: меняет состояние и уходит
-        # наружу — main.py по нему решает, идёт ли текст через модель.
-        clicks: list[bool] = []
-
-        def notify(enabled: bool) -> None:
-            clicks.append(enabled)
-
-        panel._notify_toggle_ai = notify
-
-        class _Event:
-            widget = panel._label
-            state = 0
-
-            def __init__(self, hit) -> None:
-                self.x = (hit[0] + hit[2]) // 2
-                self.y = (hit[1] + hit[3]) // 2
-                self.x_root = self.x
-                self.y_root = self.y
-
-        event = _Event(panel._hit_ai)
-        panel._on_mouse_down(event)
-        panel._on_release(event)
-        check(
-            "переключение ИИ во время распознавания сработало",
-            panel.ai_enabled() is True and clicks == [True],
-            (panel.ai_enabled(), clicks),
-        )
-        panel._on_mouse_down(event)
-        panel._on_release(event)
-        check(
-            "выключение ИИ во время распознавания сработало",
-            panel.ai_enabled() is False and clicks == [True, False],
-            (panel.ai_enabled(), clicks),
-        )
-
-        # Долгое нажатие на тот же ползунок открывает окно промпта: это
-        # один из входов в него, пункта «Промпт обработки…» в меню нет.
-        # Порядок настоящий: нажали, держим, отпустили.
-        opened: list[bool] = []
-        panel._on_edit_prompt = lambda: opened.append(True)
-
-        def press_and_release(hold_s: float) -> None:
-            """Нажали, подержали, отпустили — всё событиями окна."""
-            event = _Event(panel._hit_ai)
-            panel._on_mouse_down(event)
-            # Ждём в потоке Tk: отложенная задача «держим ещё» должна
-            # отработать раньше отпускания, как в живом приложении. Плюс
-            # небольшой запас, чтобы панель успела решить это наверняка.
-            _ui_wait(root, hold_s + 0.15)
-            panel._on_release(event)
-
-        begin = len(clicks)
-        press_and_release(0.05)
-        check(
-            "короткое нажатие переключает ИИ",
-            len(clicks) == begin + 1 and opened == [],
-            (clicks[begin:], opened),
-        )
-        press_and_release(_LONG_PRESS_S + 0.3)
-        check("долгое нажатие открывает окно промпта", opened == [True], opened)
-        check(
-            "долгое нажатие ИИ не переключает",
-            len(clicks) == begin + 1,
-            clicks[begin:],
-        )
-        # Отпускание, которое потерялось: второе нажатие и отпускание не
-        # должны открыть окно повторно.
-        event = _Event(panel._hit_ai)
-        panel._on_mouse_down(event)
-        panel._on_release(event)
-        check("после долгого окно не открывается повторно", opened == [True], opened)
-        # Esc открывает окно, только пока панель на экране. Панель спрятана
-        # (простой) — клавиша не должна открывать ничего невидимого.
-        opened.clear()
-        panel.update("idle")
-        time.sleep(0.5)
-        check("в простое панель спрятана", not panel._window_shown)
-        panel._on_escape(None)
-        check("спрятанная панель: Esc окно не открывает", opened == [], opened)
+        # --- запись ---------------------------------------------------------
+        panel.reset_session()
         panel.update("recording")
-        time.sleep(0.5)
-        check("панель снова на экране", panel._window_shown)
-        panel._on_escape(None)
-        check("видимая панель: Esc открывает окно промпта", opened == [True], opened)
-        panel.update("transcribing", "12 сек · ~8 сек осталось", 0.42)
+        panel.flush()
+        _wait_state(panel, "recording")
+        started = panel.page_state()["duration"]
+        print(f"       часы записи сразу после старта: {started:.2f} с")
+        time.sleep(1.6)
+        at_2 = panel.page_state()["duration"]
+        caption_2 = panel._record_caption()
+        print(f"       через 1,6 с: {at_2:.2f} с, подпись {caption_2!r}")
+        check("часы записи идут на живом пути", at_2 > started + 1.0, (started, at_2))
+        shot_2 = _window_image(window, root)
+        record_size = _ui(root, lambda: (window.winfo_width(), window.winfo_height()))
+        record_place = _ui(root, lambda: (window.winfo_rootx(), window.winfo_rooty(),
+                                          window.winfo_width(), window.winfo_height()))
+        # Снимок на второй секунде: на нём «Запись 2 сек».
+        shot_2.save(Path(__file__).resolve().parent / "panel-record-2s.png")
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline and panel.page_state()["duration"] < 5.6:
+            time.sleep(0.1)
+        at_6 = panel.page_state()["duration"]
+        caption_6 = panel._record_caption()
+        print(f"       у 6-й секунды: {at_6:.2f} с, подпись {caption_6!r}")
+        check(
+            "подпись записи выросла на живом пути",
+            caption_2 != caption_6 and caption_6.endswith("сек"),
+            (caption_2, caption_6),
+        )
+        # Снимок на шестой секунде: другой текст, чем на втором.
+        shot_6 = _window_image(window, root)
+        shot_6.save(Path(__file__).resolve().parent / "panel-record-6s.png")
+        check(
+            "снимки 2-й и 6-й секунды разные",
+            shot_2.tobytes() != shot_6.tobytes(),
+            "кадры совпали",
+        )
+
+        # --- «Автоотправка»: левая половина, половина полосы ---------------
+        lay_rec = panel._layout()
+        half = (lay_rec["content_w"] - panel._spec(_GAP)) // 2
+        auto_rec = panel._hit_auto
+        expected_rec = (lay_rec["pad_x"], lay_rec["switch_top"],
+                        lay_rec["pad_x"] + half, lay_rec["switch_top"] + lay_rec["switch_h"])
+        print(f"       плашка автоотправки на записи: {auto_rec}, ожидалось {expected_rec}, "
+              f"половина полосы {half}")
+        check("плашка автоотправки на записи есть", auto_rec == expected_rec, (auto_rec, expected_rec))
+        check("плашка автоотправки — половина полосы, не во всю", auto_rec is not None
+              and (auto_rec[2] - auto_rec[0]) == half and auto_rec[2] < lay_rec["pad_x"] + lay_rec["content_w"],
+              (auto_rec, half))
+        texts_now = _texts(panel, root)
+        text = next((t for t, _b in texts_now if "Авто" in t), "")
+        text_box = next((b for t, b in texts_now if "Авто" in t), None)
+        print(f"       подпись плашки: {text!r} {text_box} при плашке {auto_rec}")
+        check(
+            "подпись «Автоотправка» не срезана краем плашки",
+            text == "Автоотправка" and text_box is not None
+            and text_box[0] >= auto_rec[0] and text_box[2] <= auto_rec[2],
+            (text, text_box, auto_rec),
+        )
+        check("ползунка ИИ на панели нет", panel._hit_ai is None, panel._hit_ai)
+        check("надписи про ИИ на записи нет", not any("ИИ" in t for t, _b in texts_now),
+              [t for t, _b in texts_now])
+
+        # --- кружок и надпись: одна середина --------------------------------
+        dot_box, texts_frame = _ui(root, lambda: (panel._dot_box, list(panel._texts)))
+        title_box = next((b for t, b in texts_frame if t == "Запись — говорите"), None)
+        title_mid = None if title_box is None else (title_box[1] + title_box[3]) / 2
+        dot_mid = None if dot_box is None else (dot_box[1] + dot_box[3]) / 2
+        print(f"       середина надписи y={title_mid}, кружка y={dot_mid}, место кружка {dot_box}")
+        check(
+            "кружок и надпись стоят на одной середине",
+            title_mid is not None and dot_mid is not None and abs(title_mid - dot_mid) <= 0.5,
+            (title_box, dot_box),
+        )
+
+        # --- нажатие на плашку при записи -----------------------------------
+        def press(box) -> None:
+            """Нажатие по месту плашки, как живой клик мышью."""
+
+            class _Event:
+                widget = panel._label
+                state = 0
+                x = (box[0] + box[2]) // 2
+                y = (box[1] + box[3]) // 2
+                x_root = x
+                y_root = y
+
+            panel._on_mouse_down(_Event())
+
+        was = panel.skip_auto_enter()
+        turned = was
+        off_progress = panel._auto_enter_btn.progress
+        if auto_rec is not None:
+            press(auto_rec)
+            time.sleep(0.35)
+            turned = panel.skip_auto_enter()
+        check("нажатие на автоотправку при записи сработало", turned is not was, (was, turned))
+        if auto_rec is not None:
+            off_progress = panel._auto_enter_btn.progress
+            press(auto_rec)
+            time.sleep(0.35)
+        check(
+            "повторное нажатие возвращает автоотправку",
+            panel.skip_auto_enter() is was and panel._auto_enter_btn.progress > 0.9,
+            (panel.skip_auto_enter(), off_progress, panel._auto_enter_btn.progress),
+        )
+
+        # --- распознавание --------------------------------------------------
+        panel.update("transcribing", "3 сек · ~7 сек осталось", 0.1)
+        _wait_state(panel, "transcribing")
         time.sleep(0.4)
+        lay = panel._layout()
+        auto_work = panel._hit_auto
+        expected_work = (lay["pad_x"], lay["switch_top"],
+                         lay["pad_x"] + half, lay["switch_top"] + lay["switch_h"])
+        print(f"       плашка автоотправки на распознавании: {auto_work}, ожидалось {expected_work}")
+        check("«Готово» на распознавании убрано", panel._hit_stop is None, panel._hit_stop)
+        check("плашка автоотправки осталась на распознавании", auto_work == expected_work,
+              (auto_work, expected_work))
+        check("на распознавании ИИ на панели нет", panel._hit_ai is None, panel._hit_ai)
+
+        # Тумблер видно: выключенная плашка темнее включённой.
+        was = panel.skip_auto_enter()
+        if auto_work is not None:
+            bright_on = _region_light(_window_image(window, root), auto_work)
+            press(auto_work)
+            time.sleep(0.35)
+            bright_off = _region_light(_window_image(window, root), panel._hit_auto)
+            print(f"       светлых точек в плашке: включённая {bright_on:.3f}, "
+                  f"выключенная {bright_off:.3f}")
+        else:
+            bright_on = bright_off = 0.0
+        check("автоотправку можно переключить на распознавании",
+              panel.skip_auto_enter() is not was, (was, panel.skip_auto_enter()))
+        check("тумблер на распознавании видно", abs(bright_on - bright_off) > 0.05,
+              (round(bright_on, 4), round(bright_off, 4)))
+        if auto_work is not None:
+            press(auto_work)
+            time.sleep(0.35)
+
+        # --- полоса хода и подпись ------------------------------------------
+        bar_y = lay["progress_top"] + lay["progress_h"] // 2
+        frame = _window_image(window, root)
+        point = frame.getpixel((lay["pad_x"] + 30, bar_y))
+        print(f"       точка полосы хода ({lay['pad_x'] + 30}, {bar_y}): {point}, "
+              f"полоса {lay['progress_top']}..{lay['progress_top'] + lay['progress_h']}, "
+              f"подпись с {lay['detail_top']}")
+        check("на распознавании видна полоса хода", point[2] - point[0] > 40, point)
+        caption = next(((t, b) for t, b in _texts(panel, root) if "сек" in t), None)
+        check(
+            "мелкая подпись стоит под полосой",
+            caption is not None
+            and caption[1][1] >= lay["progress_top"] + lay["progress_h"],
+            (caption, lay["progress_top"] + lay["progress_h"]),
+        )
+        # Кадры идут сами: панель не ждёт вестей о ходе.
+        frames_before = panel._pulse_frames
+        time.sleep(0.5)
+        check("на распознавании кадры идут сами", panel._pulse_frames > frames_before,
+              (frames_before, panel._pulse_frames))
+
+        # --- высота окна: 130/142, растёт вверх -----------------------------
+        work_size = _ui(root, lambda: (window.winfo_width(), window.winfo_height()))
+        work_place = _ui(root, lambda: (window.winfo_rootx(), window.winfo_rooty(),
+                                        window.winfo_width(), window.winfo_height()))
+        print(f"       окно на записи {record_place}, на распознавании {work_place}, "
+              f"раскладка {lay['bottom']}")
+        check("высота окна на записи как в раскладке", record_size[1] == lay_rec["bottom"],
+              (record_size, lay_rec["bottom"]))
+        check("высота окна на распознавании как в раскладке", work_size[1] == lay["bottom"],
+              (work_size, lay["bottom"]))
+        check("окно выросло вверх, а низ остался на месте",
+              work_place[1] + work_place[3] == record_place[1] + record_place[3]
+              and work_place[3] - record_place[3] == panel._spec(12),
+              (record_place, work_place))
+
 
         # Обработка отменена на ходу (выключили ИИ посреди очереди абзацев):
         # строка об этом обязана дойти до журнала, а не только до консоли.
@@ -330,57 +381,96 @@ def test_panel_during_transcribing() -> None:
             _config.LOCAL_CONFIG_PATH = original_local
             tmp.cleanup()
 
-        # Снимок: на нём видно, что подписи-заголовка нет, «Готово» нет, полоса
-        # ИИ есть.
+        # --- код обработки жив ----------------------------------------------
+        toggles: list[bool] = []
+        panel._notify_toggle_ai = toggles.append
+        was_ai = panel.ai_enabled()
+        panel._on_toggle_ai()
+        check(
+            "код обработки жив: ползунок меняет состояние",
+            panel.ai_enabled() is not was_ai and toggles == [panel.ai_enabled()],
+            (was_ai, panel.ai_enabled(), toggles),
+        )
+        panel._on_toggle_ai()
+        panel.set_ai_error("ключ отклонён")
+        check("код обработки жив: надпись про ошибку", "ошибка" in panel._ai_text(), panel._ai_text())
+        panel.set_ai_error(None)
+        panel.set_ai_ready(False)
+        check("код обработки жив: «ИИ не настроен»", panel._ai_text() == "ИИ не настроен",
+              panel._ai_text())
+        panel.set_ai_ready(True)
+        check("плашки ИИ по-прежнему нет", panel._hit_ai is None, panel._hit_ai)
+
+        # --- снимок окна на распознавании ------------------------------------
         picture = _window_image(window, root)
         path = Path(__file__).resolve().parent / "panel-transcribing.png"
         picture.save(path)
         print(f"       снимок: {path}")
-        # Надписей «Запись — говорите» и «Готово» на распознавании не рисуется:
-        # проверяется не по снимку (в строке состояния стоит полоса хода, и
-        # она даёт тёмные точки), а по списку того, что панель положила на
-        # рисунок в этом кадре. По снимку видно только полосу — её и смотрим.
-        texts = [text for text, _box in panel._texts]
+        texts = [text for text, _box in _texts(panel, root)]
         check(
             "«Готово» и «Говорите…» на распознавании не нарисованы",
             not any(("Готово" in text) or ("говорите" in text) for text in texts),
             texts,
         )
-        check(
-            "подпись хода нарисована",
-            any("сек" in text for text in texts),
-            texts,
-        )
-        switch_box = panel._hit_ai
-        assert switch_box is not None
-        # Снимок шире экрана кратно масштабу: тогда и место, и рисунок
-        # считаются в пикселях экрана — так проще.
-        pixel = picture.width / (396.0)
-        region = picture.crop(
-            (
-                int(switch_box[0] * pixel),
-                int(switch_box[1] * pixel),
-                int(switch_box[2] * pixel),
-                int(switch_box[3] * pixel),
-            )
-        ).convert("L")
-        # У включённой полосы яркий кружок и светлая надпись: тёмных точек
-        # на ней много и они не одной кучей.
-        dark_share = float((np.asarray(region) < 120).astype(np.float32).mean())
-        check(
-            "полоса ИИ нарисована",
-            dark_share > 0.04,
-            round(dark_share, 4),
-        )
+        check("подпись хода нарисована", any("сек" in text for text in texts), texts)
 
+        # --- снова запись: всё на своих местах -------------------------------
         panel.update("recording")
-        time.sleep(0.4)
+        _wait_state(panel, "recording")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and panel._hit_auto is None:
+            time.sleep(0.05)
         check("на записи «Готово» снова есть", panel._hit_stop is not None)
-        check("на записи автоотправки нет", panel._hit_auto is None)
-        check("на записи ИИ снова на всю ширину", not panel._bottom_ai_only)
+        check("на записи автоотправка снова на месте",
+              panel._hit_auto is not None and panel._hit_auto[1] == panel._layout()["switch_top"],
+              panel._hit_auto)
+        check("на записи ИИ на панели по-прежнему нет", panel._hit_ai is None)
+
+
     finally:
         panel.stop()
         time.sleep(0.4)
+def _ui(root, action):
+    """Выполнить разговор с Tk в потоке панели и дождаться ответа."""
+    done = threading.Event()
+    box: dict = {}
+
+    def wrapper() -> None:
+        try:
+            box["value"] = action()
+        finally:
+            done.set()
+
+    root.after(0, wrapper)
+    done.wait(timeout=10.0)
+    return box.get("value")
+
+
+def _texts(panel: StatusPanel, root) -> list[tuple[str, tuple[int, int, int, int]]]:
+    """Надписи последнего кадра, прочитанные в потоке панели.
+
+    Читать _texts снаружи — гонка: панель рисует кадр за кадром, и список
+    успевает поймать середину рисунка. Тогда проверка видит то не все
+    надписи, то пустоту.
+    """
+    return _ui(root, lambda: list(panel._texts)) or []
+
+
+def _wait_state(panel: StatusPanel, state: str, timeout: float = 8.0) -> None:
+    """Дождаться, пока панель встанет в нужное состояние (оно идёт через очередь Tk)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if panel._state == state and panel._window_shown:
+            return
+        time.sleep(0.05)
+
+
+def _region_light(picture, box) -> float:
+    """Доля светлых точек в куске снимка: по ней видно, включена плашка или нет."""
+    region = picture.crop((box[0], box[1], box[2], box[3])).convert("L")
+    return float((np.asarray(region) > 90).astype(np.float32).mean())
+
+
 
 
 def _ui_wait(root, seconds: float) -> None:
@@ -478,11 +568,22 @@ if __name__ == "__main__":
     test_page_reports_empty_bars_after_clear()
     test_other_state_change_clears_bars()
     test_step_change_keeps_bars()
-    test_panel_during_transcribing()
+    test_live_panel_path()
     print()
     if FAILURES:
         print(f"ПРОВАЛЕНО: {len(FAILURES)}")
         for name in FAILURES:
             print(f"  - {name}")
-        raise SystemExit(1)
-    print("Всё прошло.")
+        code = 1
+    else:
+        print("Всё прошло.")
+        code = 0
+    # Выход мимо уборки Tk: панель погашена, а разговор с Tcl в этом процессе
+    # убирать некому — обычный выход падает на «async handler deleted by the
+    # wrong thread», и код возврата теряется. Всё, что проверка хотела
+    # сказать, уже сказано (так же выходит `check_panel_paint`).
+    import os  # noqa: PLC0415
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
