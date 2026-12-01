@@ -638,6 +638,35 @@ class _GlassWindow:
         except Exception:  # noqa: BLE001
             pass
 
+    def ensure_painted(self) -> bool:
+        """Снять с окна слой прозрачности и попросить его перерисоваться.
+
+        Слоёное окно Windows показывает из себя одно место: рисунка и кнопок
+        на экране нет, остаётся чёрный прямоугольник — ровно то, на что
+        жалуются. Признак слоя возвращается окну сам после показа, поэтому
+        здесь он снимается ещё раз, а окно просят перерисоваться целиком:
+        без перерисовки рисунок, положенный в метку, так и остался бы
+        непоказанным.
+        """
+        if not self._installed or self._user32 is None:
+            return False
+        if not self._refresh_hwnd():
+            return False
+        window = self._wintypes.HWND(self._hwnd)
+        try:
+            extended = self._user32.GetWindowLongW(window, -20)
+            if extended & 0x00080000:
+                self._user32.SetWindowLongW(window, -20, extended & ~0x00080000)
+                self.reason = "снят признак слоя"
+        except Exception:  # noqa: BLE001
+            return False
+        try:
+            self._user32.InvalidateRect(window, None, True)
+            self._user32.UpdateWindow(window)
+        except Exception:  # noqa: BLE001
+            return False
+        return True
+
     def _setup_calls(self) -> None:
         """Размеры и формы вызовов: 32-битные числа и указатели надо объявлять."""
         user32, w = self._user32, self._wintypes
@@ -650,6 +679,10 @@ class _GlassWindow:
         user32.SetWindowPos.restype = ctypes.c_bool
         user32.SetWindowPos.argtypes = [w.HWND, w.HWND, ctypes.c_int, ctypes.c_int,
                                         ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        user32.InvalidateRect.restype = ctypes.c_bool
+        user32.InvalidateRect.argtypes = [w.HWND, ctypes.c_void_p, ctypes.c_bool]
+        user32.UpdateWindow.restype = ctypes.c_bool
+        user32.UpdateWindow.argtypes = [w.HWND]
 
     def reapply(self) -> bool:
         """Поставить окну «без рамки и без прозрачности» после показа.
@@ -1444,7 +1477,13 @@ class _TkStatusPanel:
         if self._state != "idle":
             top = lay["switch_top"]
             sh = lay["switch_h"]
-            self._hit_ai = (px, top, px + lay["content_w"], top + sh)
+            # Плашка «Обработка ИИ» — половина ширины, как был ползунок до
+            # правки: во всю ширину он выходил растянутым. Стоит она на правой
+            # половине, где стояла всегда; левая свободна — «Автоотправки» на
+            # панели больше нет.
+            half = (lay["content_w"] - self._spec(_GAP)) // 2
+            left = px + half + self._spec(_GAP)
+            self._hit_ai = (left, top, left + half, top + sh)
             self._bottom_ai_only = False
             self._switch(d, self._hit_ai, self._ai_btn, top, sh)
         else:
@@ -1531,24 +1570,37 @@ class _TkStatusPanel:
         Каждый кадр мигания — это новая картинка для Tk. Обычный путь из
         Pillow даёт ей имя вида `pyimage1`, и после замены такая картинка
         остаётся в Tk навсегда: за час записи их набираются тысячи, и Tk
-        застревает в поиске места под новые. Поэтому картинка называется
-        сама, а прежняя стирается в тот же миг — в Tk всегда одна картинка
-        панели.
+        застревает в поиске места под новые. Поэтому прежняя картинка
+        стирается здесь же, в тот же миг, — в Tk всегда одна картинка панели.
+
+        Назвать картинку своим именем нельзя, и это дорого обошлось: под одним
+        и тем же именем Tk заводит новую картинку и стирает прежнюю, а уборка
+        прежней ссылки стирает уже новую. Метка остаётся с именем, которого в
+        Tk нет: `image "<имя>" doesn't exist`, нутро пустое, и на экране
+        вместо панели виден чёрный прямоугольник. Поэтому имя даёт сам Tk, а
+        прежняя картинка стирается по своему имени — оно у каждой своё.
 
         Покадровый рисунок нужен и снаружи — им снимают панель для проверки.
         Он кладётся в поле `_frame_image` и меняется вместе с картинкой в Tk:
         снимок берёт кадр из него (Tk у полупрозрачной картинки свою копию
         наружу не отдаёт, а снимок экрана отдаёт на этой машине пустоту).
         """
-        expected = ImageTk.PhotoImage(shown)
-        image = ImageTk.PhotoImage(shown, master=label.tk, name=f"{label._w}-frame")
+        previous = str(self._photo) if self._photo is not None else ""
+        image = ImageTk.PhotoImage(shown, master=label)
         label.configure(image=image)
         self._photo = image
+        # Прежняя картинка стирается по своему имени, и только после того, как
+        # метка взяла новую: иначе Tk остаётся с двумя и больше картинками
+        # панели и за час записи забивается ими.
+        if previous:
+            try:
+                label.tk.call("image", "delete", previous)
+            except tk.TclError:
+                pass
         # Та же надпись, что ушла слоем на рисунок: снимки и проверки берут
         # её отсюда, а не с экрана — Tk у полупрозрачной картинки свою копию
         # наружу не отдаёт, а снимок экрана отдаёт на этой машине пустоту.
         self._frame_image = shown.copy()
-        del expected
 
     def _small_body(self, w: int, h: int) -> Image.Image:
         """Корпус панели в размере окна, готовый под рисунок кадра.
@@ -3197,13 +3249,31 @@ class _TkStatusPanel:
         # Рисунок — до показа: тогда окно выходит сразу с панелью нужного
         # состояния, а не с той, что осталась от прошлого раза.
         self._render()
-        self._window.deiconify()
-        self._glass.reapply()
-        self._window.lift()
-        self._force_paint()
-        # Прозрачность, которой Tk гасит и зажигает окно, снимает с него
-        # признак служебного окна. Ставим его заново уже на показанном окне.
         self._glass.mark_service_window()
+        self._window.deiconify()
+        self._window.lift()
+        # Досылка всего, что накопилось у Tk: рисунок в метке выполняется по
+        # событию «простоя», а не сразу. Без досылки окно выходит на экран
+        # раньше рисунка и держит пустое нутро весь показ.
+        try:
+            for _ in range(8):
+                self._window.update_idletasks()
+                self._window.update()
+                time.sleep(0.02)
+        except tk.TclError:
+            pass
+        # Служебный признак и вид окна Windows пересчитывает с задержкой: без
+        # этой паузы и второго пересчёта на месте панели остаётся пустая
+        # плашка.
+        try:
+            self._window.tk.call("update", "idletasks")
+            self._window.tk.call("update")
+        except (tk.TclError, RuntimeError):
+            pass
+        # Слой прозрачности и перерисовка — последним: после показа Windows
+        # возвращает окну признак слоя, а рисунок в метке остаётся
+        # невыведенным. Без этого на месте панели виден чёрный прямоугольник.
+        self._glass.ensure_painted()
         self._window_shown = True
 
     def _hide_window(self) -> None:
@@ -3212,31 +3282,6 @@ class _TkStatusPanel:
             return
         self._window.withdraw()
         self._window_shown = False
-
-    def _hold_window_off_screen(self) -> None:
-        """Свести прозрачность окна в ноль, пока оно переставляется."""
-        if self._window is None:
-            return
-        try:
-            self._window.attributes("-alpha", 0.0)
-        except tk.TclError:
-            pass
-
-    def _force_paint(self) -> None:
-        """Дослать рисунок в Windows и убрать заслонку прозрачности."""
-        if self._window is None:
-            return
-        try:
-            self._window.update_idletasks()
-            self._window.update()
-        except tk.TclError:
-            return
-        try:
-            self._window.attributes("-alpha", 1.0)
-            self._window.update_idletasks()
-            self._window.update()
-        except tk.TclError:
-            pass
 
     def flush(self) -> None:
         """Вывести на экран всё, что уже нарисовано, не дожидаясь событий Tk.

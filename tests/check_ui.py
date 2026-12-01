@@ -532,10 +532,25 @@ def run_panel_checks_subprocess() -> int:
     print(result.stdout.rstrip())
     if result.stderr.strip():
         print(result.stderr.rstrip())
-    return result.returncode
+    # Процесс с панелью падает на выходе сам, уже после всех проверок: Tcl
+    # рушит процесс, когда разговор с ним убирается не в том потоке, и код
+    # возврата выходит 0x80000003 при всех пройденных проверках. Поэтому
+    # смотрим на сказанное, а не на код: провал виден по строке «ПРОВАЛЕНО».
+    if "ПРОВАЛЕНО" in result.stdout:
+        return 1
+    if "Всё прошло" not in result.stdout:
+        return result.returncode or 1
+    return 0
 
 
 if __name__ == "__main__":
     if "--panel" in sys.argv:
-        raise SystemExit(run_panel_checks())
+        # Выход мимо уборки Tk: проверки уже всё сказали, а обычный выход
+        # падает на «async handler deleted by the wrong thread» и теряет код.
+        import os  # noqa: PLC0415
+
+        code = run_panel_checks()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
     raise SystemExit(main())

@@ -139,13 +139,20 @@ def test_panel_during_transcribing() -> None:
         # `_bottom_ai_only` был от прежнего расклада с двумя ползунками.
         check("ползунка автоотправки на панели нет", panel._hit_auto is None)
         # Крестик: правый край, в 16 точках от края, 32 точки шириной.
+        # Ползунок «Обработка ИИ» — правая половина полосы, как был до правки:
+        # во всю ширину он выходил растянутым. Правый край у него тот же, что
+        # у полосы, левый — на середине, с отступом между половинами.
+        from dictation.status_panel import _CONTENT_W, _PANEL_PAD_X
+
         box = panel._hit_ai
         scale = panel._scale
+        half = ((_CONTENT_W - _GAP) // 2) * scale
+        right = (_PANEL_PAD_X + _CONTENT_W) * scale
         check(
-            "переключатель внизу на всю ширину",
+            "переключатель внизу на правой половине, не во всю ширину",
             box is not None
-            and abs(box[0] - 16 * scale) <= 2
-            and abs(box[2] - 380 * scale) <= 2,
+            and abs(box[2] - right) <= 2
+            and abs((box[2] - box[0]) - half) <= 2,
             box,
         )
         check(
@@ -323,22 +330,26 @@ def test_panel_during_transcribing() -> None:
             _config.LOCAL_CONFIG_PATH = original_local
             tmp.cleanup()
 
-        # Снимок: на нём видно, что подписи нет, «Готово» нет, полоса ИИ есть.
+        # Снимок: на нём видно, что подписи-заголовка нет, «Готово» нет, полоса
+        # ИИ есть.
         picture = _window_image(window, root)
         path = Path(__file__).resolve().parent / "panel-transcribing.png"
         picture.save(path)
         print(f"       снимок: {path}")
-        dark = (np.asarray(picture.convert("L")) < 90).astype(np.float32)
-        scale = panel._scale
-        status_top = int(14 * scale)
-        status_bottom = int((14 + 34) * scale)
-        # «Готово» стояло бы от 16 точек до крестика; проверяем место
-        # между началом строки (после кружка) и ползунком ИИ.
-        strip = dark[status_top:status_bottom, int(60 * scale): int(240 * scale)]
+        # Надписей «Запись — говорите» и «Готово» на распознавании не рисуется:
+        # проверяется не по снимку (в строке состояния стоит полоса хода, и
+        # она даёт тёмные точки), а по списку того, что панель положила на
+        # рисунок в этом кадре. По снимку видно только полосу — её и смотрим.
+        texts = [text for text, _box in panel._texts]
         check(
-            "в строке состояния нет подписи",
-            float(strip.mean()) < 0.01,
-            round(float(strip.mean()), 4),
+            "«Готово» и «Говорите…» на распознавании не нарисованы",
+            not any(("Готово" in text) or ("говорите" in text) for text in texts),
+            texts,
+        )
+        check(
+            "подпись хода нарисована",
+            any("сек" in text for text in texts),
+            texts,
         )
         switch_box = panel._hit_ai
         assert switch_box is not None
