@@ -23,6 +23,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from dictation import ai, config  # noqa: E402
 
 FAILURES: list[str] = []
+# Панели, которые нельзя отпускать до выхода: их уборка рушит процесс.
+_KEEP: list[object] = []
 
 
 def check(name: str, condition: bool, detail: str = "") -> None:
@@ -179,7 +181,7 @@ def test_panel_click_is_saved() -> None:
         check("кнопка включила", panel.ai_enabled())
         check("наружу сказано о включении", saved == [True], repr(saved))
         check("в настройках включено", config.load_config()["ai_enabled"] is True)
-        panel.stop()
+        panel.stop_safely()
 
         again = StatusPanel(ai_enabled=config.load_config()["ai_enabled"])
         check("после перезапуска обработка включена", again.ai_enabled())
@@ -191,7 +193,11 @@ def test_panel_click_is_saved() -> None:
                 break
             time.sleep(0.05)
         check("кнопка выключила", not again.ai_enabled())
-        again.stop()
+        again.stop_safely()
+        # Панели держим живыми до конца прогона: их уборка при выходе попадает
+        # в чужой поток, Tcl рушит процесс, и код возврата теряется. Выход в
+        # конце файла — мимо уборки.
+        _KEEP.extend((panel, again))
     finally:
         config.CONFIG_PATH = original_path
         config.LOCAL_CONFIG_PATH = original_local
@@ -555,4 +561,12 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Проверки поднимают панель Tk, а обычный выход потом падает на «async
+    # handler deleted by the wrong thread» и теряет код возврата. Всё, что
+    # проверка хотела сказать, к этому времени уже сказано.
+    import os  # noqa: PLC0415
+
+    code = main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)

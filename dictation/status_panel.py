@@ -638,35 +638,6 @@ class _GlassWindow:
         except Exception:  # noqa: BLE001
             pass
 
-    def ensure_painted(self) -> bool:
-        """Снять с окна слой прозрачности и попросить его перерисоваться.
-
-        Слоёное окно Windows показывает из себя одно место: рисунка и кнопок
-        на экране нет, остаётся чёрный прямоугольник — ровно то, на что
-        жалуются. Признак слоя возвращается окну сам после показа, поэтому
-        здесь он снимается ещё раз, а окно просят перерисоваться целиком:
-        без перерисовки рисунок, положенный в метку, так и остался бы
-        непоказанным.
-        """
-        if not self._installed or self._user32 is None:
-            return False
-        if not self._refresh_hwnd():
-            return False
-        window = self._wintypes.HWND(self._hwnd)
-        try:
-            extended = self._user32.GetWindowLongW(window, -20)
-            if extended & 0x00080000:
-                self._user32.SetWindowLongW(window, -20, extended & ~0x00080000)
-                self.reason = "снят признак слоя"
-        except Exception:  # noqa: BLE001
-            return False
-        try:
-            self._user32.InvalidateRect(window, None, True)
-            self._user32.UpdateWindow(window)
-        except Exception:  # noqa: BLE001
-            return False
-        return True
-
     def _setup_calls(self) -> None:
         """Размеры и формы вызовов: 32-битные числа и указатели надо объявлять."""
         user32, w = self._user32, self._wintypes
@@ -679,10 +650,6 @@ class _GlassWindow:
         user32.SetWindowPos.restype = ctypes.c_bool
         user32.SetWindowPos.argtypes = [w.HWND, w.HWND, ctypes.c_int, ctypes.c_int,
                                         ctypes.c_int, ctypes.c_int, ctypes.c_uint]
-        user32.InvalidateRect.restype = ctypes.c_bool
-        user32.InvalidateRect.argtypes = [w.HWND, ctypes.c_void_p, ctypes.c_bool]
-        user32.UpdateWindow.restype = ctypes.c_bool
-        user32.UpdateWindow.argtypes = [w.HWND]
 
     def reapply(self) -> bool:
         """Поставить окну «без рамки и без прозрачности» после показа.
@@ -3270,10 +3237,6 @@ class _TkStatusPanel:
             self._window.tk.call("update")
         except (tk.TclError, RuntimeError):
             pass
-        # Слой прозрачности и перерисовка — последним: после показа Windows
-        # возвращает окну признак слоя, а рисунок в метке остаётся
-        # невыведенным. Без этого на месте панели виден чёрный прямоугольник.
-        self._glass.ensure_painted()
         self._window_shown = True
 
     def _hide_window(self) -> None:

@@ -28,9 +28,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from dictation import panel_style  # noqa: E402
 from dictation.prompt import DEFAULT_PROMPT, load_prompt  # noqa: E402
 from dictation.prompt_editor import PromptEditor  # noqa: E402
-from dictation.status_panel import StatusPanel  # noqa: E402
+from dictation.status_panel import StatusPanel, _TkStatusPanel  # noqa: E402
 
 FAILURES: list[str] = []
+# Панели, которые нельзя отпускать до выхода: их уборка рушит процесс.
+_KEEP: list[object] = []
+
+
+def _keep_stopped_panels() -> None:
+    """Не давать остановленным панелям убираться до конца прогона.
+
+    Панель живёт в своём потоке Tk, и уборка разговора с Tcl попадает не в
+    тот поток: Tcl рушит процесс с «async handler deleted by the wrong
+    thread». В живом приложении панель одна и живёт до конца запуска, а
+    проверка заводит их по нескольку. Поэтому остановленную панель держим в
+    списке до выхода, а выходим мимо уборки (см. конец файла).
+    """
+    original = _TkStatusPanel.stop
+
+    def stop(self) -> None:  # noqa: ANN001
+        original(self)
+        _KEEP.append(self)
+
+    _TkStatusPanel.stop = stop  # type: ignore[method-assign]
+
+
+_keep_stopped_panels()
 
 
 def check(name: str, condition: bool, detail: str = "") -> None:
@@ -45,9 +68,14 @@ def stop_panel(panel: StatusPanel) -> None:
     Панель живёт в своём потоке и строит свой корень Tk. Второй корень в том
     же процессе Tk делит с первым картинки и не всегда стартует чисто, поэтому
     каждая панель в проверке работает отдельным процессом.
+
+    Сама панель остаётся в памяти до конца прогона: если дать ей убраться
+    здесь, уборка попадает не в тот поток, Tcl рушит процесс, и до конца
+    проверок дело не доходит.
     """
     panel.stop()
     time.sleep(0.4)
+    _KEEP.append(panel)
 
 
 def test_prompt_editor() -> None:
@@ -532,15 +560,7 @@ def run_panel_checks_subprocess() -> int:
     print(result.stdout.rstrip())
     if result.stderr.strip():
         print(result.stderr.rstrip())
-    # Процесс с панелью падает на выходе сам, уже после всех проверок: Tcl
-    # рушит процесс, когда разговор с ним убирается не в том потоке, и код
-    # возврата выходит 0x80000003 при всех пройденных проверках. Поэтому
-    # смотрим на сказанное, а не на код: провал виден по строке «ПРОВАЛЕНО».
-    if "ПРОВАЛЕНО" in result.stdout:
-        return 1
-    if "Всё прошло" not in result.stdout:
-        return result.returncode or 1
-    return 0
+    return result.returncode
 
 
 if __name__ == "__main__":
