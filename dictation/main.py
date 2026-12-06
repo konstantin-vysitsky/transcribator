@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import queue
 import sys
 import threading
 import time
@@ -35,45 +34,6 @@ LOG_NAME = "dictation.log"
 # Журнал пишут несколько потоков: микрофон, модель, вставка. Одна строка
 # должна лечь целиком, а не перемешаться с соседней.
 _LOG_LOCK = threading.Lock()
-
-# Подписи моделей распознавания такие же, как в меню трея: по ним в меню
-# видно, какая модель работает сейчас. В меню теперь только GigaAM и
-# Whisper Turbo; остальное помнится, чтобы работа на старом выборе не
-# теряла подпись.
-_STREAM_TRAY_LABELS = {
-    "whisper-large-v3-turbo": "Whisper Turbo",
-    "t-one": "T-one",
-    "zipformer-small": "Zipformer-small",
-    "zipformer-small-int8": "Zipformer-small",
-    "whisper-small": "Whisper-small",
-    "whisper-medium": "Whisper-medium",
-}
-
-
-def stream_tray_label(recognition: str) -> str:
-    return _STREAM_TRAY_LABELS.get(recognition, "GigaAM")
-
-
-def load_stream_model(recognition: str, cpu_threads: int):
-    """Загрузить потоковую модель. None — работать на GigaAM.
-
-    Модель не грузится (нет файлов, не хватает памяти) — приложение не
-    встаёт: GigaAM на месте, и диктовка остаётся. Причина видна в журнале.
-    """
-    if recognition == "gigaam":
-        return None
-    try:
-        if recognition.startswith("whisper"):
-            from dictation.whisper_stream import load_model
-
-            return load_model(recognition, max(1, cpu_threads))
-        from dictation.streaming import _recognizer
-
-        return _recognizer(recognition, max(1, cpu_threads))
-    except Exception as exc:  # noqa: BLE001 — потоковая модель это опыт
-        print(f"Потоковая модель не загрузилась: {exc}")
-        return None
-
 
 def log_line(project_root: Path, message: str) -> None:
     """Записать строку в журнал приложения.
@@ -219,9 +179,6 @@ def main() -> None:
         return
 
     cfg = config.load_config()
-    # Номер потоковой диктовки: по нему поток дописывания в поле отличает
-    # свою диктовку от уже отменённой.
-    typing_nonce = 0
     project_root = config.CONFIG_PATH.parent
     use_tray = args.tray
     busy = threading.Event()
@@ -246,17 +203,6 @@ def main() -> None:
 
     stop_event = threading.Event()
     transcribe_cancel = threading.Event()
-    # Отдельная отмена для потоковой диктовки: на панели есть кнопка
-    # «отмена», и она должна отменять текущую запись, а не весь текст.
-    stream_cancel = threading.Event()
-    # Текущая потоковая диктовка: куда звук идёт прямо сейчас. None —
-    # обычная диктовка, распознаём после остановки.
-    stream_live: list[object | None] = [None]
-    # Вставка по ходу речи: очередь того, что печатать, и счёт последней
-    # вставки. Очередь — на одну диктовку, `typing[1]` — её состояние.
-    # Очередь того, что дописать в поле, состояние вставки и приписка на
-    # конец диктовки: её считает _stop_stream_live после остановки.
-    typing: list = [queue.Queue(), {}, None]
     restart_requested = False
     tray_app = None
     hotkey: HotkeyListener | None = None
@@ -297,7 +243,6 @@ def main() -> None:
 
     def abort_transcription() -> None:
         transcribe_cancel.set()
-        stream_cancel.set()
         if hotkey is not None:
             hotkey.reset_state()
         if recorder.is_recording():
@@ -330,156 +275,22 @@ def main() -> None:
     print("Загрузка модели распознавания речи...")
     print(f"Потоки CPU в настройках: {cfg['cpu_threads']} (применяются при запуске)")
     log_line(project_root, "загрузка модели распознавания речи")
-    # Какая модель работает: GigaAM (после остановки) или потоковая
-    # (по ходу речи). Задаётся в меню трея и переживает перезапуск;
-    # потоковая не заменяет GigaAM, а стоит рядом с ней.
-    recognition = cfg.get("recognition", "gigaam")
-    # Модель держим отдельно от счёта: счёт на каждую диктовку свой, а
-    # модель, загруженная один раз, живёт до перезапуска.
-    stream_model = load_stream_model(recognition, cfg["cpu_threads"])
-    if stream_model is None:
-        # Нет модели или она не поднялась: диктовка остаётся на GigaAM.
-        # Опечатка в настройках уже заменена GigaAM при чтении, так что
-        # сюда приходит только настоящая поломка.
-        if recognition != "gigaam":
-            log_line(
-                project_root,
-                f"потоковая модель «{recognition}» не загрузилась — работаю на GigaAM",
-            )
-        recognition = "gigaam"
-        cfg["recognition"] = "gigaam"
-        transcriber = Transcriber(
-            model=cfg["model"],
-            cpu_threads=cfg["cpu_threads"],
-            remove_fillers_enabled=cfg.get("remove_fillers", True),
-            pause_newline_s=float(cfg.get("pause_newline_s", 2.0)),
-            pause_paragraph_s=float(cfg.get("pause_paragraph_s", 6.0)),
-        )
-    else:
-        transcriber = None
-    runtime_label = (
-        f"stream/{recognition}, cpu" if stream_model is not None else transcriber.runtime_label()
+    # Распознавание одно и отложенное: сначала запись, потом текст.
+    transcriber = Transcriber(
+        model=cfg["model"],
+        cpu_threads=cfg["cpu_threads"],
+        remove_fillers_enabled=cfg.get("remove_fillers", True),
+        pause_newline_s=float(cfg.get("pause_newline_s", 2.0)),
+        pause_paragraph_s=float(cfg.get("pause_paragraph_s", 6.0)),
     )
+    runtime_label = transcriber.runtime_label()
     print(f"Модель загружена ({runtime_label})")
     log_line(project_root, f"модель загружена: {runtime_label}")
     if tray_app is not None:
         tray_app.set_runtime_info(runtime_label)
-        tray_app.set_stream_label(stream_tray_label(cfg.get("recognition", "gigaam")))
     if use_tray:
         # Громкость видна на панели только во время записи.
         recorder.on_level = tray_app.set_microphone_level if tray_app is not None else None
-
-    def _on_stream_piece(piece: str) -> None:
-        """Модель закончила слово — отдать его потоку вставки.
-
-        Зовётся из потока модели, поэтому здесь только очередь: вставка
-        занимает время, и в потоке модели она тормозила бы распознавание.
-        """
-        typing[0].put(piece)
-
-    def _typing_worker(nonce: int) -> None:
-        """Дописывать в поле по ходу речи. Живёт до конца диктовки."""
-        from dictation.live_typing import type_live
-        from dictation.paster import foreground_is, paste_text
-
-        type_live(
-            typing[0],
-            typing[1],
-            nonce,
-            paste=paste_text,
-            foreground=foreground_is,
-            target_window=lambda: record_target_hwnd,
-            append_space=bool(cfg["paste_append_space"]),
-            log=lambda message: log_line(project_root, message),
-            name=threading.current_thread().name,
-        )
-    def _start_stream_live() -> None:
-        """Начать потоковую диктовку: новый счёт для новой фразы."""
-        from dictation.streaming import StreamingTranscriber
-
-        # Модель загружена одна; счёт создаётся заново, и прошлый текст в
-        # новую диктовку не попадает.
-        stream_cancel.clear()
-        # Модель выбирает своё считывание: у Whisper это пачка фраз, у
-        # потоковой sherpa — непрерывный счёт. Публичная часть у них одна.
-        if recognition.startswith("whisper"):
-            from dictation.whisper_stream import WhisperStreaming
-
-            live = WhisperStreaming(
-                model=recognition,
-                cpu_threads=cfg["cpu_threads"],
-                on_text=None,
-                model_ref=stream_model,
-                log=lambda message: log_line(project_root, message),
-            )
-        else:
-            live = StreamingTranscriber(
-                model=recognition,
-                cpu_threads=cfg["cpu_threads"],
-                on_text=None,
-                model_ref=stream_model,
-                # Журнал модели: по нему видно, доходят ли слова и с какой
-                # секунды от нажатия F7. Пишется из потока модели.
-                log=lambda message: log_line(project_root, message),
-            )
-        # Дописывание в поле: модель зовёт эту функцию на каждое законченное
-        # слово, а в поле его ставит отдельный поток. Раньше здесь стоял
-        # `None`, и приписки не было вовсе — текст появлялся только в конце.
-        live.set_typing(True, _on_stream_piece)
-        # Новая вставка на новую диктовку: прошлые счётчики не годятся.
-        while not typing[0].empty():
-            typing[0].get_nowait()
-        nonlocal typing_nonce
-        typing_nonce += 1
-        nonce = typing_nonce
-        typing[1] = {
-            "nonce": nonce,
-            "printed": "",
-            "pasted": False,
-            "len": 0,
-            "ever": False,
-            "final": False,
-            # Отсчёт для журнала: секунды приписки считаются от нажатия F7.
-            "started": time.monotonic(),
-        }
-        stream_live[0] = live
-        live.start()
-        # Поток вставки — свой: модель зовёт его из своего потока и ждать его
-        # не должна.
-        threading.Thread(
-            target=_typing_worker, args=(nonce,), daemon=True, name="stream-type"
-        ).start()
-        recorder.on_audio_chunk = live.feed
-        if tray_app is not None:
-            tray_app.set_live_text("", active=True)
-
-
-    def _stop_stream_live(tail: np.ndarray | None = None) -> str | None:
-        """Закончить потоковую диктовку и вернуть сказанное одной строкой.
-
-        `tail` — звук, записанный, но пришедший из кольца уже после
-        остановки: в записи он есть, а в модель ещё не попал.
-        """
-        live = stream_live[0]
-        stream_live[0] = None
-        recorder.on_audio_chunk = None
-        if live is None:
-            return None
-        if stream_cancel.is_set():
-            live.cancel()
-            return None
-        # Звук в модель уже шёл по ходу записи. Повторно отдавать ту же
-        # запись нельзя: модель получала её дважды, и в журнале выходило
-        # «в модели 36 секунд звука» при восемнадцати сказанных. Второй
-        # раз отдаём только если в модель не попало вообще ничего.
-        already = float(getattr(live, "_audio_seconds", 0.0))
-        if tail is not None and len(tail) and already <= 0.0:
-            live.feed(tail)
-        text = live.finish()
-        # В поле уже стоит всё, кроме последнего слова и точки: их считаем
-        # здесь, пока модель дочитала хвост записи.
-        typing[2] = live.final_append()
-        return text
 
     def _log_foreground(where: str) -> None:
         """Что на переднем плане перед вставкой: для журнала цепочки."""
@@ -487,215 +298,6 @@ def main() -> None:
         log_line(
             project_root,
             f"{where}: на переднем плане hwnd={fg_hwnd}, «{fg_title}», класс={fg_class}",
-        )
-
-    def _deliver_text(text: str, raw_text: str, use_ai: bool) -> bool:
-        """Вставить готовый текст в окно и записать это в историю панели.
-
-        Одно место для обеих моделей: вставка, Enter, история и строки
-        журнала одинаковы, чем бы текст ни распознали.
-        """
-        auto_enter = cfg.get("paste_auto_enter", False)
-        if tray_app is not None and tray_app.should_skip_auto_enter():
-            auto_enter = False
-        _log_foreground("вставка готового текста")
-        pasted, enter_sent = paste_text(
-            text,
-            append_space=cfg["paste_append_space"],
-            auto_enter=auto_enter,
-            target_hwnd=record_target_hwnd,
-        )
-        if tray_app is not None:
-            tray_app.add_transcription(text)
-        if pasted:
-            suffix = " + Enter" if enter_sent else ""
-            print(f"Вставлено{suffix}: {text}")
-        else:
-            print("Не удалось вставить текст")
-            log_line(project_root, "не удалось вставить текст")
-            if text != raw_text:
-                print(f"Было распознано: {raw_text}")
-        log_line(
-            project_root,
-            f"{'вставлено' if pasted else 'НЕ вставлено'} ({len(text)} знаков)",
-        )
-        return pasted
-
-    def _process_stream(
-        text: str,
-        audio: np.ndarray,
-        saved_path: Path | None,
-        started_at: float,
-    ) -> None:
-        """Потоковая диктовка закончена: дочистить текст и вставить.
-
-        Сборка, чистка, обработка ИИ и вставка — те же, что у GigaAM.
-        Отличие одно: текст мог уже появиться на панели по ходу, и здесь
-        он заменяется окончательным.
-        """
-        from dictation.streaming import merged_text
-
-        raw_text = merged_text(text)
-        if not raw_text.strip():
-            log_line(
-                project_root,
-                (
-                    "потоковое распознавание дало пустой текст, "
-                    f"громкость {peak_percent(audio)}% шкалы, "
-                    f"микрофон «{recorder.input_device_name() or 'как в Windows'}»"
-                ),
-            )
-            if tray_app is not None:
-                tray_app.set_live_text("", active=False)
-            return
-        text = raw_text
-        if cfg.get("remove_fillers", True):
-            from dictation.cleanup import load_fillers, remove_fillers
-
-            text = remove_fillers(text, load_fillers())
-        if tray_app is not None:
-            tray_app.set_live_text(text, active=False)
-            tray_app.mark_transcribed()
-        use_ai = _ai_decision()
-        # Итог обработки ИИ. Когда она выключена, итога нет — и ниже это
-        # проверяется явно: без такой строки обращение к `ai_error` падало
-        # с UnboundLocalError уже после вставки текста.
-        ai_error: str | None = None
-        if use_ai and not stream_cancel.is_set():
-            if tray_app is not None:
-                tray_app.set_activity("processing", "жду ответа модели…")
-            text, ai_error = ai.process_text(
-                text,
-                prompt=load_prompt(project_root),
-                api_key=str(cfg.get("ai_api_key", "")),
-                base_url=str(cfg.get("ai_base_url", ai.DEFAULT_BASE_URL)),
-                model=str(cfg.get("ai_model", ai.DEFAULT_MODEL)),
-                timeout_s=float(cfg.get("ai_timeout_s", ai.DEFAULT_TIMEOUT_S)),
-                should_stop=lambda: _ai_stopped(stream_cancel),
-            )
-            if tray_app is not None:
-                tray_app.finish_ai_stage(recovered=ai_error is None)
-            if ai_error is not None and ai_error != ai.CANCELLED:
-                log_line(project_root, f"обработка через ИИ не удалась: {ai_error}")
-            if stream_cancel.is_set():
-                return
-            if ai_error == ai.CANCELLED:
-                # Выключили обработку или нажали крестик посреди очереди
-                # абзацев: остаток в модель не уходил, вставляем распознанное.
-                log_line(
-                    project_root,
-                    "обработка через ИИ отменена на ходу: вставляю распознанный текст",
-                )
-                text = raw_text
-                ai_error = None
-                use_ai = False
-            elif not _ai_decision():
-                # Ответ пришёл, а обработку выключили, пока ждали: берём
-                # распознанное, ответ модели больше не нужен.
-                log_line(
-                    project_root,
-                    "обработка через ИИ выключена во время запроса: вставляю распознанный текст",
-                )
-                text = raw_text
-                ai_error = None
-                use_ai = False
-        if stream_cancel.is_set():
-            return
-        # Счёт этой диктовки: по нему в конце видно, сколько раз модель
-        # поправила уже записанное.
-        live = stream_live[0]
-        # Файл с текстом остаётся только в папке записей; саму запись
-        # убирает `store.trim`, она же чистит старые.
-        store.save_text(saved_path, text)
-        store.keep(saved_path)
-        face = typing[1]
-        auto_enter = cfg.get("paste_auto_enter", False)
-        if tray_app is not None and tray_app.should_skip_auto_enter():
-            auto_enter = False
-        tail = typing[2]
-        if use_ai and tail is not None:
-            # Обработка через ИИ переписывает слово в уже напечатанном:
-            # дописать нечем, ставим её ответ целиком вместо черновика.
-            # Это единственный случай, когда вставленное заменяется.
-            if face.get("pasted"):
-                try:
-                    from dictation.paster import erase_pasted
-
-                    erase_pasted(int(face.get("len", 0) or 0), record_target_hwnd)
-                except Exception:  # noqa: BLE001 — окончательная вставка важнее
-                    pass
-            typed_ok = _deliver_text(text, raw_text, use_ai)
-        elif use_ai:
-            # ИИ упал: в поле уже стоит сказанное, вставлять второй раз нечего.
-            typed_ok = True
-        elif tail is not None:
-            # Ничего не стираем: дописываем только то, чего в поле ещё нет —
-            # незаконченное слово и точку. Ошибки модели в уже напечатанных
-            # словах остаются как есть: черновик, который стирался и
-            # переписывался, человеку мешал больше, чем помогал.
-            _log_foreground("дописывание хвоста")
-            pasted, enter_sent = paste_text(
-                tail,
-                append_space=cfg["paste_append_space"],
-                auto_enter=auto_enter,
-                target_hwnd=record_target_hwnd,
-                only_if_foreground=bool(face.get("ever")),
-            )
-            typed_ok = pasted
-            if pasted:
-                log_line(
-                    project_root,
-                    f"в поле дописано {len(tail)} знаков" + (" + Enter" if enter_sent else ""),
-                )
-            else:
-                # Пока говорили, человек ушёл в другое окно — туда по ходу
-                # речи не писали. Вставляем в то окно, что на экране сейчас.
-                _log_foreground("вставка целиком после смены окна")
-                pasted, enter_sent = paste_text(
-                    text,
-                    append_space=cfg["paste_append_space"],
-                    auto_enter=auto_enter,
-                    target_hwnd=record_target_hwnd,
-                )
-                typed_ok = pasted
-                if tray_app is not None:
-                    tray_app.add_transcription(text)
-                if pasted:
-                    log_line(project_root, f"окно сменилось: вставлено целиком ({len(text)} знаков)")
-        else:
-            # По ходу речи ничего не вставлялось: обычная вставка целиком.
-            # А если по ходу речи всё уже было в поле, второй раз вставлять
-            # нельзя — текст задвоится. У Whisper хвоста часто нет: он
-            # отдаёт слова по ходу, и последнее тоже уже стоит.
-            if face.get("ever"):
-                typed_ok = True
-                log_line(project_root, "в поле уже всё сказанное, дописывать нечего")
-            else:
-                typed_ok = _deliver_text(text, raw_text, use_ai)
-        pasted = typed_ok
-        if tray_app is not None:
-            tray_app.set_live_text(text, active=False)
-            tray_app.mark_transcribed()
-            if ai_error is not None:
-                tray_app.report_ai_error(ai_error)
-            elif use_ai:
-                tray_app.clear_ai_error()
-        if not pasted:
-            log_line(
-                project_root,
-                f"потоковая диктовка не вставлена, текст: {text[:200]}",
-            )
-        # Сколько шло после отпускания клавиши: потоковая модель дочищает
-        # хвост и вставляет текст, и по этой цифре видно, стоит ли ждать.
-        log_line(
-            project_root,
-            f"потоковая диктовка: {len(audio) / SAMPLE_RATE:.1f} с речи, "
-            f"{time.monotonic() - started_at:.1f} с на всё (включая вставку)"
-            + (
-                f", модель поправила уже написанное {live.revisions} раз"
-                if live is not None and live.revisions
-                else ""
-            ),
         )
 
     # Решение об обработке на момент вопроса, а не на момент вставки. Кнопку
@@ -788,11 +390,6 @@ def main() -> None:
                 # успевает показаться с картинкой прошлой диктовки — с
                 # полосой под конец — и только потом её перерисовывает.
                 tray_app.flush()
-            # Потоковая диктовка: текст на панели появляется по ходу речи.
-            # Поднимается до открытия микрофона, чтобы первый же кусок звука
-            # попал в модель, а не в пустоту.
-            if stream_model is not None:
-                _start_stream_live()
             if not recorder.start():
                 # Запись уже идёт: второе нажатие не должно её стирать.
                 # Показываем это человеку, чтобы не выглядело как зависание.
@@ -1058,35 +655,6 @@ def main() -> None:
             else:
                 log_line(project_root, f"обработка прервана через {elapsed:.1f} с")
 
-    def _process_stream_guarded(
-        text: str,
-        audio: np.ndarray,
-        saved_path: Path | None,
-        started_at: float,
-    ) -> None:
-        """То же, что `_process_audio_guarded`, для потоковой диктовки.
-
-        Признак занятости снимается всегда, а сбой ложится в журнал: без
-        этого неудачная вставка оставляла бы диктовку «занятой» навсегда.
-        """
-        failure: str | None = None
-        try:
-            _process_stream(text, audio, saved_path, started_at)
-        except BaseException as exc:  # noqa: BLE001 — приложение не должно замереть
-            failure = f"{type(exc).__name__}: {exc}"
-            print(f"сбой потоковой диктовки: {failure}")
-            log_line(project_root, f"сбой потоковой диктовки: {failure}")
-        finally:
-            busy.clear()
-            _set_processing_thread(None)
-            if hotkey is not None:
-                hotkey.reset_state()
-            reset_tray_idle()
-            if failure is None:
-                log_line(project_root, "обработка закончена")
-            else:
-                log_line(project_root, "обработка прервана")
-
     def on_record_stop() -> bool:
         if not recorder.is_recording():
             # Молчать здесь нельзя: снаружи это «нажимаю — ничего». Так уже
@@ -1101,11 +669,9 @@ def main() -> None:
                 quiet_beep_stop()
             except Exception:
                 pass
-        # Поток закрывается сразу после остановки записи: всё сказанное
-        # уже попало в модель, и ей остаётся дочитать хвост. Звук записанный,
-        # но ещё не пришедший из кольца, после этого в модель не попадёт —
-        # поток закрыт. Поэтому хвост из кольца отдаётся модели отдельно.
-        live = stream_live[0]
+        # Звук забирается из кольца один раз: остановка закрывает вход, и всё
+        # сказанное приходит сюда целиком. Распознавание — после этого, по
+        # готовой записи.
         try:
             result = recorder.stop_with_noise()
         except Exception as exc:
@@ -1115,7 +681,6 @@ def main() -> None:
             # снаружи это «включается, слушает и перестаёт работать».
             print(f"Ошибка остановки записи: {exc}")
             log_line(project_root, f"ошибка остановки записи: {exc}")
-            _stop_stream_live()
             busy.clear()
             reset_tray_idle()
             return False
@@ -1129,9 +694,6 @@ def main() -> None:
                 "запись пуста: микрофон ничего не собрал "
                 "(отключён или выбран молчащий)",
             )
-            _stop_stream_live(audio)
-            if tray_app is not None:
-                tray_app.set_live_text("", active=False)
             busy.clear()
             reset_tray_idle()
             return True
@@ -1151,23 +713,14 @@ def main() -> None:
         # шкалы) объявляла тишиной, хотя модель узнавала её. Теперь модель
         # слышит каждую запись, а когда текста нет — в журнале остаются
         # громкость записи и имя микрофона, чтобы причина была видна.
-        stream_text = _stop_stream_live(audio if live is not None else None)
-        if stream_text is not None:
-            # Потоковая диктовка: текст уже распознан по ходу, остаётся
-            # дочистить и вставить. В фоне, чтобы клавиша отвечала сразу.
-            worker = threading.Thread(
-                target=_process_stream_guarded,
-                args=(stream_text, audio, saved, stop_started),
-                daemon=True,
-                name="process-stream",
-            )
-        else:
-            worker = threading.Thread(
-                target=_process_audio_guarded,
-                args=(audio, saved, noise),
-                daemon=True,
-                name="process-audio",
-            )
+        # Звук уже на диске: дальше только распознать и вставить. В фоне,
+        # чтобы клавиша отвечала сразу.
+        worker = threading.Thread(
+            target=_process_audio_guarded,
+            args=(audio, saved, noise),
+            daemon=True,
+            name="process-audio",
+        )
         _set_processing_thread(worker)
         worker.start()
         return True

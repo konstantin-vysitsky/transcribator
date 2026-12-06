@@ -16,5 +16,8 @@
   "panel_style": "black",
   "panel_theme": "dark",
   "microphone": "Микрофон (fifine Microphone)",
+  "recognition": "gigaam",
+  "pause_newline_s": 2.0,
+  "pause_paragraph_s": 6.0,
   "panel_scale": 0.0
 }

@@ -748,11 +748,6 @@ class Recorder:
         # Куда сообщать громкость: панель показывает, что её слышно. Звать
         # необязательно, а без него запись работает как прежде.
         self.on_level: Callable[[float], None] | None = None
-        # Куда отдавать прозвучавший звук сразу, куском. Нужен потоковому
-        # распознаванию: оно слушает по ходу, а не ждёт конца записи.
-        # Зовётся из звуковой нити, поэтому получатель обязан возвращаться
-        # тут же — всю тяжёлую работу он делает у себя.
-        self.on_audio_chunk: Callable[[np.ndarray], None] | None = None
 
     def _callback(self, indata: np.ndarray, _frames: int, _time, status) -> None:
         if status:
@@ -770,14 +765,6 @@ class Recorder:
             recording = self._recording
             if recording:
                 self._chunks.append(chunk)
-                # Потоковое распознавание получает кусок под тем же замком,
-                # что и очередь: иначе часть звука осталась бы в записи, но
-                # не дошла до модели.
-                if self.on_audio_chunk is not None and len(chunk):
-                    try:
-                        self.on_audio_chunk(chunk)
-                    except Exception:
-                        self.on_audio_chunk = None
             elif self._preroll:
                 self._ring.append(chunk)
                 self._ring_count += len(chunk)

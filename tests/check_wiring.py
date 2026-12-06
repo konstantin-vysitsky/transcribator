@@ -222,7 +222,6 @@ def test_tray_menu() -> None:
     app._panel_style = "black"
     app._panel_theme = "auto"
     app._microphone = ""
-    app._stream_model = "gigaam"
     app._history = __import__("collections").deque(maxlen=3)
     app._history_lock = __import__("threading").Lock()
 
@@ -451,12 +450,11 @@ def test_default_prompt_content() -> None:
 
 
 def test_recognition_choice() -> None:
-    """Выбор распознавания: в меню одна рабочая модель — GigaAM.
+    """Выбор распознавания: пункта в меню нет, модель одна — GigaAM.
 
-    Старые потоковые (T-one, Zipformer-small, Whisper-small, medium) из меню
-    убраны и с диска удалены: диктовкой по ходу речи человек не пользуется.
-    Whisper Turbo на этом процессоре за речью не успевает, поэтому пункта
-    нет и у него. Проверка падает, если кто-то вернёт пункт в меню.
+    Диктовка только отложенная: сначала запись, потом текст. Потоковые
+    модели и Whisper сняты, поэтому в меню нет ни выбора модели, ни слова
+    «по ходу речи». Старое значение в файле настроек становится GigaAM.
     """
     print("выбор распознавания:")
     from dictation.tray import TrayApp
@@ -472,41 +470,21 @@ def test_recognition_choice() -> None:
 
         app = TrayApp(project_root=Path(tmp.name), status_text="x", on_exit=lambda: None)
         menu = app._build_menu()
-        item = next(i for i in menu.items if str(i.text) == "Распознавание")
-        labels = [str(i.text) for i in item.submenu.items] if item.submenu else []
-        print(f"       модели: {labels}")
-        check("в меню GigaAM", "GigaAM" in labels, labels)
-        check("в меню одна модель", labels == ["GigaAM"], labels)
+        labels = [str(i.text) for i in menu.items]
+        print(f"       пункты меню: {labels}")
+        check("подменю «Распознавание» в меню нет", "Распознавание" not in labels, labels)
         check(
-            "старых потоковых и Whisper в меню нет",
+            "потоковых моделей в меню нет",
             not any(
                 mark in label
                 for label in labels
-                for mark in ("T-one", "Zipformer", "Whisper")
+                for mark in ("T-one", "Zipformer", "Whisper", "по ходу речи")
             ),
             labels,
         )
-        check(
-            "подписи без «по ходу речи»",
-            not any("по ходу речи" in label for label in labels),
-            labels,
-        )
-        check("GigaAM отмечена", True in [bool(i.checked) for i in item.submenu.items])
 
-        app._select_recognition("whisper-large-v3-turbo")(None, None)
-        check(
-            "выбор значения записан",
-            config.load_config()["recognition"] == "whisper-large-v3-turbo",
-            config.load_config()["recognition"],
-        )
-        check("выбор переживает перезапуск", TrayApp(
-            project_root=Path(tmp.name), status_text="x", on_exit=lambda: None
-        )._stream_model == "whisper-large-v3-turbo")
-
-        app._select_recognition("gigaam")(None, None)
-        check("возврат на GigaAM записан", config.load_config()["recognition"] == "gigaam")
-
-        # Опечатка в файле не должна отнимать рабочую диктовку.
+        # Старое значение в файле не отнимает рабочую диктовку и не ломает
+        # приложение: что бы ни было записано, распознаём GigaAM.
         def _normalized(value: str) -> str:
             return config._clamp({"recognition": value})["recognition"]
 
@@ -515,34 +493,12 @@ def test_recognition_choice() -> None:
             _normalized("нет такой модели") == "gigaam",
         )
         check(
-            "Whisper Turbo известен настройкам",
-            _normalized("whisper-large-v3-turbo") == "whisper-large-v3-turbo",
-        )
-        check("известное значение остаётся", _normalized("zipformer-small") == "zipformer-small")
-
-        # Выбор, оставшийся с прежних времён, виден в меню отметкой, но
-        # вернуть модель пунктом нельзя: в меню её нет, а у T-one и
-        # Zipformer ещё и нет файлов на диске.
-        leftover = TrayApp(project_root=Path(tmp.name), status_text="x", on_exit=lambda: None)
-        leftover.set_stream_label("t-one")
-        leftover_menu = leftover._build_menu()
-        leftover_item = next(i for i in leftover_menu.items if str(i.text) == "Распознавание")
-        leftover_labels = [str(i.text) for i in leftover_item.submenu.items]
-        print(f"       при старом выборе: {leftover_labels}")
-        check(
-            "убранная модель видна отметкой, но выключена",
-            any("убрана из меню" in label for label in leftover_labels),
-            leftover_labels,
+            "старое значение Whisper в файле становится GigaAM",
+            _normalized("whisper-large-v3-turbo") == "gigaam",
         )
         check(
-            "пунктов T-one и Zipformer всё равно нет",
-            not any(label in ("T-one", "Zipformer-small") for label in leftover_labels),
-            leftover_labels,
-        )
-        check(
-            "выбор не потерян",
-            leftover._stream_model == "t-one",
-            leftover._stream_model,
+            "старое значение потоковой в файле становится GigaAM",
+            _normalized("zipformer-small") == "gigaam",
         )
     finally:
         config.CONFIG_PATH = original_path

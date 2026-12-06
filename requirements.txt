@@ -1,16 +1,18 @@
-gigaam @ git+https://github.com/salute-developers/GigaAM.git
-torch
-torchaudio
+# Что нужно для работы диктовки. Модель GigaAM выгружена в ONNX и лежит в
+# models/onnx: torch для диктовки не нужен.
+#
+# torch ставится только для разовой выгрузки модели (tools/export_onnx.py) и
+# для готовых пакетов, которым он нужен. Поставить так:
+#   .venv\Scripts\python.exe -m pip install -r requirements-torch.txt
+onnxruntime
+sentencepiece
 sounddevice
 numpy
 pynput
 pyperclip
 pystray
 Pillow
-# Значок трея берётся готовым рисунком SVG и превращается в картинку.
 resvg-py
-# Окно панели и окно промпта — страницы в браузерном движке Windows.
 pywebview
-# Связь Python с системными формами Windows, на которых живёт окно движка.
 pythonnet
 setuptools<81

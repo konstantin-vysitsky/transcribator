@@ -22,25 +22,6 @@ from dictation.tray_icon import make_icon
 ActivityState = Literal["idle", "recording", "transcribing", "processing"]
 _HISTORY_SIZE = 3
 _PREVIEW_LEN = 48
-# Выбор модели распознавания. Подпись -> значение в config.json. В меню
-# одна рабочая модель — GigaAM: она распознаёт запись после остановки и
-# успевает за речью на этом процессоре. Потоковые модели из меню убраны:
-# диктовку по ходу речи человек не использует, а T-one и Zipformer-small
-# ещё и удалены с диска. Код их помнит (см. _HIDDEN_MODEL_LABELS): выбор,
-# оставшийся в настройках с прежних времён, не теряется.
-_STREAM_LABELS = {
-    "GigaAM": "gigaam",
-}
-# Модели, которые в меню не показываются, но работу помнят: подпись для них
-# берётся отсюда, чтобы в меню не висела модель, которой в нём нет.
-_HIDDEN_MODEL_LABELS = {
-    "whisper-large-v3-turbo": "Whisper Turbo",
-    "t-one": "T-one",
-    "zipformer-small": "Zipformer-small",
-    "zipformer-small-int8": "Zipformer-small",
-    "whisper-small": "Whisper-small",
-    "whisper-medium": "Whisper-medium",
-}
 # Расширенный вид окна и признак «служебное окно»: такое окно Windows не
 # показывает на панели задач отдельной кнопкой.
 _GWL_EXSTYLE = -20
@@ -182,7 +163,6 @@ class TrayApp:
         # равно должен показывать выбор человека: он вступит в силу, когда
         # микрофон вставят обратно.
         self._microphone = str(cfg.get("microphone", "") or "").strip()
-        self._stream_model = str(cfg.get("recognition", "gigaam") or "gigaam")
         self._panel_style = panel_style.normalize_style(cfg.get("panel_style"))
         self._panel_theme = panel_style.normalize_theme(cfg.get("panel_theme"))
         if self._panel_style not in PAGE_STYLES:
@@ -295,21 +275,6 @@ class TrayApp:
         self._runtime_info = info.strip()
         self._refresh_menu()
 
-    def set_stream_label(self, label: str) -> None:
-        """Как назвать модель распознавания в меню выбора.
-
-        Принимается и подпись, и значение из `config.json`: убранные из меню
-        модели тоже сюда приходят, и записанное значение не должно теряться.
-        """
-        if label in _STREAM_LABELS:
-            self._stream_model = _STREAM_LABELS[label]
-            self._refresh_menu()
-            return
-        known = tuple(_STREAM_LABELS.values()) + tuple(_HIDDEN_MODEL_LABELS)
-        if label in known:
-            self._stream_model = label
-            self._refresh_menu()
-
     def set_tooltip(self, text: str) -> None:
         self._idle_tooltip = text
         if self._activity == "idle" and self._icon is not None:
@@ -318,12 +283,6 @@ class TrayApp:
     def set_microphone_level(self, level: float) -> None:
         """Громкость микрофона на панель: панель показывает, что слышно."""
         self._status_panel.set_level(level)
-
-    def set_live_text(self, text: str, active: bool = True) -> None:
-        """Текст по ходу речи на панель (потоковое распознавание)."""
-        panel = getattr(self._status_panel, "set_live_text", None)
-        if panel is not None:
-            panel(text, active)
 
     def flush(self) -> None:
         """Вывести панель на экран сразу, не оставляя очередь на потом."""
@@ -476,10 +435,6 @@ class TrayApp:
                 ),
             ),
             pystray.MenuItem(
-                "Распознавание",
-                pystray.Menu(*self._recognition_menu_items()),
-            ),
-            pystray.MenuItem(
                 "Потоки CPU (перезагрузка)",
                 pystray.Menu(*cpu_items),
             ),
@@ -519,36 +474,6 @@ class TrayApp:
             pystray.MenuItem("Перезагрузить", self._restart),
             pystray.MenuItem("Выход", self._exit),
         )
-
-    def _recognition_menu_items(self) -> list[pystray.MenuItem]:
-        """Пункты подменю «Распознавание».
-
-        Модель, записанная раньше и убранная из меню (например `t-one`),
-        пунктом всё равно видна: иначе в меню не было бы отмечено ничего, и
-        непонятно, чем телефон работает. Пункт убранной модели выключен:
-        вернуть её можно только правкой `config.json`.
-        """
-        items = [
-            pystray.MenuItem(
-                label,
-                self._select_recognition(value),
-                checked=lambda _item, value=value: self._stream_model == value,
-                radio=True,
-            )
-            for label, value in _STREAM_LABELS.items()
-        ]
-        if self._stream_model in _HIDDEN_MODEL_LABELS:
-            label = _HIDDEN_MODEL_LABELS[self._stream_model]
-            items.append(
-                pystray.MenuItem(
-                    f"{label} (убрана из меню)",
-                    None,
-                    checked=lambda _item: True,
-                    radio=True,
-                    enabled=False,
-                )
-            )
-        return items
 
     def microphone(self) -> str:
         return self._microphone
@@ -628,20 +553,6 @@ class TrayApp:
             config.save_config(cfg)
             if self._on_hotkey_mode_change is not None:
                 self._on_hotkey_mode_change(mode)
-            self._refresh_menu()
-
-        return _handler
-
-    def _select_recognition(self, value: str) -> Callable[[pystray.Icon, pystray.MenuItem], None]:
-        """Выбрать модель распознавания. В меню сейчас одна — GigaAM."""
-
-        def _handler(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
-            if self._stream_model == value:
-                return
-            self._stream_model = value
-            cfg = config.load_config()
-            cfg["recognition"] = value
-            config.save_config(cfg)
             self._refresh_menu()
 
         return _handler

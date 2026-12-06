@@ -1,0 +1,6 @@
+# Только для разовой выгрузки модели в ONNX (tools/export_onnx.py).
+# Диктовка эти пакеты не зовёт.
+gigaam @ git+https://github.com/salute-developers/GigaAM.git
+torch
+torchaudio
+onnx

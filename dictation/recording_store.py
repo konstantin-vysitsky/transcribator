@@ -86,7 +86,6 @@ class RecordingStore:
         if path is None:
             return
         self.trim()
-
     def pending(self) -> list[Path]:
         """Все сохранённые записи. Новые — первыми."""
         if not self._dir.is_dir():

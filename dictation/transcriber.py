@@ -8,9 +8,19 @@ import numpy as np
 from dictation import chunking
 from dictation.chunking import format_text, split
 from dictation.cleanup import load_fillers, remove_fillers
+from dictation.onnx_model import get_model as get_onnx_model
+from dictation.onnx_model import has_model as has_onnx_model
 from dictation.pauses import find_pauses, join_parts, separators
 from dictation.recorder import SAMPLE_RATE
-from transcribe import load_model, transcribe_gigaam
+
+
+def _load_model(model: str, cpu_threads: int):
+    """Модель GigaAM из выгруженной папки; нет её — старая через torch."""
+    if has_onnx_model(model):
+        return get_onnx_model(model, threads=cpu_threads)
+    from transcribe import load_model
+
+    return load_model(model, cpu_threads)[0]
 
 
 # Куски короче этой доли секунды отдельно моделью не читаются: это щелчок или
@@ -101,7 +111,11 @@ class Transcriber:
         self.pause_newline_s = max(0.0, float(pause_newline_s))
         self.pause_paragraph_s = max(0.0, float(pause_paragraph_s))
         self._lock = threading.Lock()
-        self._model, self._device, self._compute_type = load_model(model, cpu_threads)
+        # Модель из выгруженной папки (`models/onnx`) работает без torch: её
+        # поднимает `onnx_model`. torch нужен только для прежней, не выгруженной.
+        self._model = _load_model(model, cpu_threads)
+        self._device = "cpu"
+        self._compute_type = "onnx"
 
     def _recognize(self, audio: np.ndarray) -> str:
         """Распознать одну запись; пусто — не сказало ничего.
@@ -113,7 +127,7 @@ class Transcriber:
             return ""
         first = ""
         for index, gain in enumerate(_GAIN_ATTEMPTS):
-            text = transcribe_gigaam(self._model, _gain_audio(audio, gain))
+            text = self._model.transcribe(_gain_audio(audio, gain))
             text = self._postprocess(text)
             if index == 0:
                 first = text
@@ -129,6 +143,9 @@ class Transcriber:
         return self._device
 
     def runtime_label(self) -> str:
+        label = getattr(self._model, "runtime_label", None)
+        if callable(label):
+            return label()
         return f"gigaam/{self._model_name}, {self._device}"
 
     def _postprocess(self, text: str) -> str:

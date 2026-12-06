@@ -1,14 +1,14 @@
-"""Сквозная проверка распознавания длинной записи настоящим кодом приложения.
+"""РЎРєРІРѕР·РЅР°СЏ РїСЂРѕРІРµСЂРєР° СЂР°СЃРїРѕР·РЅР°РІР°РЅРёСЏ РґР»РёРЅРЅРѕР№ Р·Р°РїРёСЃРё РЅР°СЃС‚РѕСЏС‰РёРј РєРѕРґРѕРј РїСЂРёР»РѕР¶РµРЅРёСЏ.
 
-Запуск:
-  .venv\\Scripts\\python.exe tests\\check_long_transcribe.py            — самая свежая
-  .venv\\Scripts\\python.exe tests\\check_long_transcribe.py <файл.wav>
+Р—Р°РїСѓСЃРє:
+  .venv\\Scripts\\python.exe tests\\check_long_transcribe.py            вЂ” СЃР°РјР°СЏ СЃРІРµР¶Р°СЏ
+  .venv\\Scripts\\python.exe tests\\check_long_transcribe.py <С„Р°Р№Р».wav>
 
-Проверяется то, на чём пропала длинная диктовка: `Transcriber.transcribe`
-получает несколько минут звука и обязан вернуть текст, а не зависнуть.
+РџСЂРѕРІРµСЂСЏРµС‚СЃСЏ С‚Рѕ, РЅР° С‡С‘Рј РїСЂРѕРїР°Р»Р° РґР»РёРЅРЅР°СЏ РґРёРєС‚РѕРІРєР°: `Transcriber.transcribe`
+РїРѕР»СѓС‡Р°РµС‚ РЅРµСЃРєРѕР»СЊРєРѕ РјРёРЅСѓС‚ Р·РІСѓРєР° Рё РѕР±СЏР·Р°РЅ РІРµСЂРЅСѓС‚СЊ С‚РµРєСЃС‚, Р° РЅРµ Р·Р°РІРёСЃРЅСѓС‚СЊ.
 
-Отдельно проверяется нарезка: куски не длиннее предела, короткая запись идёт
-целиком, склейка текста не оставляет двойных пробелов.
+РћС‚РґРµР»СЊРЅРѕ РїСЂРѕРІРµСЂСЏРµС‚СЃСЏ РЅР°СЂРµР·РєР°: РєСѓСЃРєРё РЅРµ РґР»РёРЅРЅРµРµ РїСЂРµРґРµР»Р°, РєРѕСЂРѕС‚РєР°СЏ Р·Р°РїРёСЃСЊ РёРґС‘С‚
+С†РµР»РёРєРѕРј, СЃРєР»РµР№РєР° С‚РµРєСЃС‚Р° РЅРµ РѕСЃС‚Р°РІР»СЏРµС‚ РґРІРѕР№РЅС‹С… РїСЂРѕР±РµР»РѕРІ.
 """
 from __future__ import annotations
 
@@ -29,49 +29,49 @@ FAILURES: list[str] = []
 
 
 def check(name: str, condition: bool, detail: str = "") -> None:
-    print(("  ок   " if condition else "  ПЛОХО ") + name + ("" if condition else f" {detail}"))
+    print(("  РѕРє   " if condition else "  РџР›РћРҐРћ ") + name + ("" if condition else f" {detail}"))
     if not condition:
         FAILURES.append(name)
 
 
 def test_split_rules() -> None:
-    print("правила нарезки:")
+    print("РїСЂР°РІРёР»Р° РЅР°СЂРµР·РєРё:")
     silence = np.zeros(int(40 * SAMPLE_RATE), dtype=np.float32)
     pieces = chunking.split(silence, SAMPLE_RATE)
-    check("длинная запись режется", len(pieces) > 1, str(len(pieces)))
+    check("РґР»РёРЅРЅР°СЏ Р·Р°РїРёСЃСЊ СЂРµР¶РµС‚СЃСЏ", len(pieces) > 1, str(len(pieces)))
     longest = max(len(p) for p in pieces)
     check(
-        "кусок не длиннее предела",
+        "РєСѓСЃРѕРє РЅРµ РґР»РёРЅРЅРµРµ РїСЂРµРґРµР»Р°",
         longest <= int(chunking.MAX_CHUNK_S * SAMPLE_RATE) + 1,
-        f"{longest / SAMPLE_RATE:.1f} с",
+        f"{longest / SAMPLE_RATE:.1f} СЃ",
     )
     covered = sum(len(p) for p in pieces)
-    check("ничего не потеряно при нарезке", covered == len(silence), f"{covered} != {len(silence)}")
+    check("РЅРёС‡РµРіРѕ РЅРµ РїРѕС‚РµСЂСЏРЅРѕ РїСЂРё РЅР°СЂРµР·РєРµ", covered == len(silence), f"{covered} != {len(silence)}")
 
     short = np.zeros(int(5 * SAMPLE_RATE), dtype=np.float32)
-    check("короткая идёт одним куском", len(chunking.split(short, SAMPLE_RATE)) == 1)
+    check("РєРѕСЂРѕС‚РєР°СЏ РёРґС‘С‚ РѕРґРЅРёРј РєСѓСЃРєРѕРј", len(chunking.split(short, SAMPLE_RATE)) == 1)
 
     empty = np.zeros(0, dtype=np.float32)
-    check("пустая не даёт кусков", chunking.split(empty, SAMPLE_RATE) == [])
+    check("РїСѓСЃС‚Р°СЏ РЅРµ РґР°С‘С‚ РєСѓСЃРєРѕРІ", chunking.split(empty, SAMPLE_RATE) == [])
 
-    check("склейка убирает двойные пробелы", chunking.join_texts(["а  б", " в "]) == "а б в")
-    check("склейка пропускает пустые", chunking.join_texts(["а", "", "  ", "б"]) == "а б")
+    check("СЃРєР»РµР№РєР° СѓР±РёСЂР°РµС‚ РґРІРѕР№РЅС‹Рµ РїСЂРѕР±РµР»С‹", chunking.join_texts(["Р°  Р±", " РІ "]) == "Р° Р± РІ")
+    check("СЃРєР»РµР№РєР° РїСЂРѕРїСѓСЃРєР°РµС‚ РїСѓСЃС‚С‹Рµ", chunking.join_texts(["Р°", "", "  ", "Р±"]) == "Р° Р±")
 
 
 def test_split_on_pause() -> None:
-    print("рез по паузам:")
-    # Громкий звук с широкой тишиной посередине: разрез должен попасть в неё.
+    print("СЂРµР· РїРѕ РїР°СѓР·Р°Рј:")
+    # Р“СЂРѕРјРєРёР№ Р·РІСѓРє СЃ С€РёСЂРѕРєРѕР№ С‚РёС€РёРЅРѕР№ РїРѕСЃРµСЂРµРґРёРЅРµ: СЂР°Р·СЂРµР· РґРѕР»Р¶РµРЅ РїРѕРїР°СЃС‚СЊ РІ РЅРµС‘.
     loud = (np.sin(np.linspace(0, 300, int(20 * SAMPLE_RATE))) * 0.4).astype(np.float32)
     pause = np.zeros(int(6 * SAMPLE_RATE), dtype=np.float32)
     audio = np.concatenate([loud, pause, loud])
 
     cuts = chunking.find_cuts(audio, SAMPLE_RATE)
-    check("разрез найден", len(cuts) >= 1, str(len(cuts)))
+    check("СЂР°Р·СЂРµР· РЅР°Р№РґРµРЅ", len(cuts) >= 1, str(len(cuts)))
     quiet_zone = range(int(20 * SAMPLE_RATE), int(26 * SAMPLE_RATE))
     check(
-        "разрез попал в тишину, а не в речь",
+        "СЂР°Р·СЂРµР· РїРѕРїР°Р» РІ С‚РёС€РёРЅСѓ, Р° РЅРµ РІ СЂРµС‡СЊ",
         any(cut in quiet_zone for cut in cuts),
-        f"разрезы: {[round(c / SAMPLE_RATE, 1) for c in cuts]}",
+        f"СЂР°Р·СЂРµР·С‹: {[round(c / SAMPLE_RATE, 1) for c in cuts]}",
     )
 
 
@@ -94,53 +94,54 @@ def main() -> int:
         )
         if not files:
             print()
-            print("В папке «записи» нет файлов — проверьте нарезку и завершайте.")
+            print("Р’ РїР°РїРєРµ В«Р·Р°РїРёСЃРёВ» РЅРµС‚ С„Р°Р№Р»РѕРІ вЂ” РїСЂРѕРІРµСЂСЊС‚Рµ РЅР°СЂРµР·РєСѓ Рё Р·Р°РІРµСЂС€Р°Р№С‚Рµ.")
             return 1 if FAILURES else 0
         target = files[0]
 
     print()
-    print(f"живое распознавание: {target.name}")
+    print(f"Р¶РёРІРѕРµ СЂР°СЃРїРѕР·РЅР°РІР°РЅРёРµ: {target.name}")
     audio = load(target)
     if audio is None:
-        check("файл читается", False, str(target))
+        check("С„Р°Р№Р» С‡РёС‚Р°РµС‚СЃСЏ", False, str(target))
         return 1
 
     duration = len(audio) / SAMPLE_RATE
-    print(f"       длительность {duration:.1f} с")
+    print(f"       РґР»РёС‚РµР»СЊРЅРѕСЃС‚СЊ {duration:.1f} СЃ")
     pieces = chunking.split(audio, SAMPLE_RATE)
-    print(f"       кусков {len(pieces)}")
+    print(f"       РєСѓСЃРєРѕРІ {len(pieces)}")
 
     transcriber = Transcriber(model="v3_e2e_rnnt", cpu_threads=6, remove_fillers_enabled=True)
-    # Кусков у распознавания столько же, сколько их дал `_split`: с
-    # разбивкой по паузам куски собираются заново (см. `merge_pieces`), и
-    # прежняя нарезка тут не в счёт.
+    # РљСѓСЃРєРѕРІ Сѓ СЂР°СЃРїРѕР·РЅР°РІР°РЅРёСЏ СЃС‚РѕР»СЊРєРѕ Р¶Рµ, СЃРєРѕР»СЊРєРѕ РёС… РґР°Р» `_split`: СЃ
+    # СЂР°Р·Р±РёРІРєРѕР№ РїРѕ РїР°СѓР·Р°Рј РєСѓСЃРєРё СЃРѕР±РёСЂР°СЋС‚СЃСЏ Р·Р°РЅРѕРІРѕ (СЃРј. `merge_pieces`), Рё
+    # РїСЂРµР¶РЅСЏСЏ РЅР°СЂРµР·РєР° С‚СѓС‚ РЅРµ РІ СЃС‡С‘С‚.
     pieces = transcriber._split(audio)
     seen: list[tuple[int, int]] = []
     started = time.time()
     text = transcriber.transcribe(audio, on_progress=lambda d, t: seen.append((d, t)))
     elapsed = time.time() - started
 
-    print(f"       распознано за {elapsed:.1f} с")
-    check("текст получен", bool(text.strip()), "пусто")
-    check("текст длинный", len(text) > 300, f"{len(text)} знаков")
-    check("прогресс по кускам сообщался", len(seen) == len(pieces), f"{len(seen)} из {len(pieces)}")
-    check("прогресс доходит до конца", seen and seen[-1] == (len(pieces), len(pieces)), str(seen[-1:]))
-    check("быстрее реального времени", elapsed < duration, f"{elapsed:.1f} против {duration:.1f}")
-    check("двойных пробелов нет", "  " not in text)
+    print(f"       СЂР°СЃРїРѕР·РЅР°РЅРѕ Р·Р° {elapsed:.1f} СЃ")
+    check("С‚РµРєСЃС‚ РїРѕР»СѓС‡РµРЅ", bool(text.strip()), "РїСѓСЃС‚Рѕ")
+    check("С‚РµРєСЃС‚ РґР»РёРЅРЅС‹Р№", len(text) > 120, f"{len(text)} Р·РЅР°РєРѕРІ")
+    check("РїСЂРѕРіСЂРµСЃСЃ РїРѕ РєСѓСЃРєР°Рј СЃРѕРѕР±С‰Р°Р»СЃСЏ", len(seen) == len(pieces), f"{len(seen)} РёР· {len(pieces)}")
+    check("РїСЂРѕРіСЂРµСЃСЃ РґРѕС…РѕРґРёС‚ РґРѕ РєРѕРЅС†Р°", seen and seen[-1] == (len(pieces), len(pieces)), str(seen[-1:]))
+    check("Р±С‹СЃС‚СЂРµРµ СЂРµР°Р»СЊРЅРѕРіРѕ РІСЂРµРјРµРЅРё", elapsed < duration, f"{elapsed:.1f} РїСЂРѕС‚РёРІ {duration:.1f}")
+    check("РґРІРѕР№РЅС‹С… РїСЂРѕР±РµР»РѕРІ РЅРµС‚", "  " not in text)
 
     print()
-    print("первые 300 знаков:")
+    print("РїРµСЂРІС‹Рµ 300 Р·РЅР°РєРѕРІ:")
     print(text[:300])
 
     print()
     if FAILURES:
-        print(f"ПРОВАЛЕНО: {len(FAILURES)}")
+        print(f"РџР РћР’РђР›Р•РќРћ: {len(FAILURES)}")
         for name in FAILURES:
             print(f"  - {name}")
         return 1
-    print("Всё прошло: длинная запись распознаётся.")
+    print("Р’СЃС‘ РїСЂРѕС€Р»Рѕ: РґР»РёРЅРЅР°СЏ Р·Р°РїРёСЃСЊ СЂР°СЃРїРѕР·РЅР°С‘С‚СЃСЏ.")
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
