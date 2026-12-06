@@ -173,6 +173,11 @@ class TrayApp:
             on_abort=self._handle_abort,
             on_stop_recording=self._handle_stop_recording,
             on_toggle_ai=self._handle_toggle_ai,
+            # Окно промпта открывается из подменю «Обработка через ИИ»
+            # (и по Esc, пока панель на экране). С панели вход пропал вместе с
+            # ползунком «Обработка ИИ», а на первом уровне пункт просили не
+            # показывать.
+            on_edit_prompt=self.open_prompt_editor,
             ai_enabled=self._ai_enabled,
             ai_ready=bool(str(cfg.get("ai_api_key", "")).strip()),
             style=self._panel_style,
@@ -433,12 +438,30 @@ class TrayApp:
                 "Потоки CPU (перезагрузка)",
                 pystray.Menu(*cpu_items),
             ),
+            # Включение обработки — подменю с двумя переключателями, как
+            # «Режим клавиши»: галочка-вкл/выкл не говорила, что за галочка.
+            # Текст промпта — здесь же: с панели вход пропал вместе с
+            # ползунком «Обработка ИИ», а на первом уровне пункт просили не
+            # показывать. Без этой строки окно промпта осталось бы недоступно.
             pystray.MenuItem(
                 "Обработка через ИИ",
-                self._toggle_ai,
-                checked=lambda _item: self._ai_enabled,
+                pystray.Menu(
+                    pystray.MenuItem(
+                        "Включена",
+                        self._select_ai(True),
+                        checked=lambda _item: self._ai_enabled,
+                        radio=True,
+                    ),
+                    pystray.MenuItem(
+                        "Выключена",
+                        self._select_ai(False),
+                        checked=lambda _item: not self._ai_enabled,
+                        radio=True,
+                    ),
+                    pystray.Menu.SEPARATOR,
+                    pystray.MenuItem("Промпт обработки…", self._edit_prompt),
+                ),
             ),
-            pystray.MenuItem("Промпт обработки…", self._edit_prompt),
             pystray.MenuItem(
                 "Микрофон",
                 pystray.Menu(*self._microphone_menu_items()),
@@ -547,6 +570,22 @@ class TrayApp:
 
         return _handler
 
+    def _select_ai(self, enabled: bool) -> Callable[[pystray.Icon, pystray.MenuItem], None]:
+        """Пункт подменю «Обработка через ИИ»: включена или выключена.
+
+        Делает то же, что и прежняя галочка-переключатель: переключает,
+        запоминает в настройках и говорит панели, чтобы её ползунок не
+        врал.
+        """
+
+        def _handler(_icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+            if self._ai_enabled == enabled:
+                return
+            self._status_panel.set_ai_default(enabled)
+            self._save_ai_enabled(enabled)
+
+        return _handler
+
     def _toggle_ai(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
         """Меню трея и кнопка панели делают одно и то же: переключают и запоминают."""
         enabled = not self._ai_enabled
@@ -556,6 +595,7 @@ class TrayApp:
         self._save_ai_enabled(enabled)
 
     def _edit_prompt(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+        """Открыть окно промпта. В меню пункта больше нет: вход — с панели."""
         self.open_prompt_editor()
 
     def _toggle_autostart(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:

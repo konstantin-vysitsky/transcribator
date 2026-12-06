@@ -35,7 +35,21 @@ DEFAULTS: dict[str, Any] = {
     # его видит система, либо его номер. Имя надёжнее номера: номера
     # меняются, когда микрофон втыкают и вынимают.
     "microphone": "",
+    # Распознавание одно и отложенное: сначала запись, потом текст (после
+    # остановки). Ключ оставлен, чтобы старые файлы настроек не ломались;
+    # любое другое значение превращается в GigaAM.
+    "recognition": "gigaam",
+    # Разбивка текста по паузам в речи: сколько секунд молчания рождают
+    # новую строку и сколько — новую строку через пустую (новый абзац).
+    # Паузы короче первого порога (вдох, «э-э») новых строк не дают. Ноль
+    # у любого порога выключает эту ступень.
+    "pause_newline_s": 2.0,
+    "pause_paragraph_s": 6.0,
 }
+
+# Допустимые модели распознавания. Всё остальное из файла превращается в
+# GigaAM: опечатка не должна отнимать у человека рабочую диктовку.
+_RECOGNITION = ("gigaam",)
 
 # Поля, которые читаются ещё и из config.local.json и там главнее.
 _LOCAL_OVERRIDES = ("ai_api_key",)
@@ -62,6 +76,12 @@ def _clamp(merged: dict[str, Any]) -> dict[str, Any]:
     merged["panel_style"] = _normalize_style(merged.get("panel_style"))
     merged["panel_theme"] = _normalize_theme(merged.get("panel_theme"))
     merged["microphone"] = _normalize_microphone(merged.get("microphone"))
+    # Пороги пауз: дробные секунды, не меньше нуля и не больше минуты —
+    # дольше человек между мыслями всё равно не молчит.
+    merged["pause_newline_s"] = max(0.0, min(60.0, float(merged.get("pause_newline_s", 2.0))))
+    merged["pause_paragraph_s"] = max(0.0, min(120.0, float(merged.get("pause_paragraph_s", 6.0))))
+    recognition = str(merged.get("recognition", "gigaam") or "gigaam").strip().lower()
+    merged["recognition"] = recognition if recognition in _RECOGNITION else "gigaam"
     return merged
 
 

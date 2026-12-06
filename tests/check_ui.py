@@ -28,9 +28,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from dictation import panel_style  # noqa: E402
 from dictation.prompt import DEFAULT_PROMPT, load_prompt  # noqa: E402
 from dictation.prompt_editor import PromptEditor  # noqa: E402
-from dictation.status_panel import StatusPanel  # noqa: E402
+from dictation.status_panel import StatusPanel, _TkStatusPanel  # noqa: E402
 
 FAILURES: list[str] = []
+# Панели, которые нельзя отпускать до выхода: их уборка рушит процесс.
+_KEEP: list[object] = []
+
+
+def _keep_stopped_panels() -> None:
+    """Не давать остановленным панелям убираться до конца прогона.
+
+    Панель живёт в своём потоке Tk, и уборка разговора с Tcl попадает не в
+    тот поток: Tcl рушит процесс с «async handler deleted by the wrong
+    thread». В живом приложении панель одна и живёт до конца запуска, а
+    проверка заводит их по нескольку. Поэтому остановленную панель держим в
+    списке до выхода, а выходим мимо уборки (см. конец файла).
+    """
+    original = _TkStatusPanel.stop
+
+    def stop(self) -> None:  # noqa: ANN001
+        original(self)
+        _KEEP.append(self)
+
+    _TkStatusPanel.stop = stop  # type: ignore[method-assign]
+
+
+_keep_stopped_panels()
 
 
 def check(name: str, condition: bool, detail: str = "") -> None:
@@ -45,9 +68,14 @@ def stop_panel(panel: StatusPanel) -> None:
     Панель живёт в своём потоке и строит свой корень Tk. Второй корень в том
     же процессе Tk делит с первым картинки и не всегда стартует чисто, поэтому
     каждая панель в проверке работает отдельным процессом.
+
+    Сама панель остаётся в памяти до конца прогона: если дать ей убраться
+    здесь, уборка попадает не в тот поток, Tcl рушит процесс, и до конца
+    проверок дело не доходит.
     """
     panel.stop()
     time.sleep(0.4)
+    _KEEP.append(panel)
 
 
 def test_prompt_editor() -> None:
@@ -162,7 +190,7 @@ def test_status_panel() -> None:
     check("панель на встроенной графике", type(panel).__name__ == "_TkStatusPanel", type(panel).__name__)
     check("кнопка ИИ создана", panel._ai_btn is not None)
     check("кнопки промпта на панели нет", not hasattr(panel, "_prompt_btn"))
-    check("кнопка автоотправки на месте", panel._auto_enter_btn is not None)
+    check("в простое плашки автоотправки нет", panel._hit_auto is None)
     check("кнопка Готово на месте", panel._stop_btn is not None)
     check("кнопка отмены на месте", panel._abort_btn is not None)
 
@@ -180,7 +208,10 @@ def test_status_panel() -> None:
         height = window.winfo_height()
         print(f"       размер окна панели: {width}x{height}")
         check("ширина разумная", 200 < width < 600, str(width))
-        check("высота разумная", 100 < height < 400, str(height))
+        # Нижняя граница — по самой панели: строка состояния, черта и ползунок
+        # «Обработка ИИ» на всю ширину в 84 точки не влезают, а выше 400 окно
+        # не должно расти ни в каком состоянии.
+        check("высота разумная", 84 < height < 400, str(height))
 
     state = panel.page_state()
     check("состояние говорит про запись", state["activity"] == "recording", repr(state["activity"]))
@@ -218,12 +249,18 @@ def test_status_panel() -> None:
     run_on_ui(lambda: press(panel, "abort", canvas))
     check("крестик доходит до Python", clicks == ["done", "abort"], repr(clicks))
     check("крестик помечает «без автоотправки»", panel.skip_auto_enter())
-    run_on_ui(panel._on_toggle_auto_enter)
-    check("переключатель автоотправки снимает отметку", not panel.skip_auto_enter())
-    run_on_ui(panel._on_toggle_auto_enter)
-    check("переключатель автоотправки ставит отметку", panel.skip_auto_enter())
-    run_on_ui(panel._on_toggle_auto_enter)
-    check("переключатель автоотправки снова снимает отметку", not panel.skip_auto_enter())
+    # Плашка «Автоотправка» на панели есть: ею человек включает и выключает
+    # её сам. Крестик снимает автоотправку только на этот раз, а сама плашка
+    # остаётся на месте и жмётся.
+    auto_box = panel._hit_auto
+    check("плашка автоотправки на записи есть", auto_box is not None, auto_box)
+    if auto_box is not None:
+        run_on_ui(lambda: press(panel, "auto", canvas))
+        check(
+            "нажатие на плашку включает автоотправку обратно",
+            not panel.skip_auto_enter(),
+            panel.skip_auto_enter(),
+        )
 
     run_on_ui(panel._on_toggle_ai)
     check("нажатие кнопки включает обработку", panel.ai_enabled())
@@ -234,17 +271,19 @@ def test_status_panel() -> None:
         button is not None and "вкл" not in button.text and "ИИ" in button.text,
         button.text if button else "",
     )
-    time.sleep(0.3)
+    # Тумблер ходит плавно, шагами по 20 мс; на загруженной машине шаг бывает
+    # длиннее, поэтому ждём конца перехода, а не ровно 0,3 с.
+    progress_on = wait_progress(button, high=True)
     check(
         "ползунок ушёл во включённое",
-        button is not None and button.progress > 0.9,
-        button.progress if button else "",
+        button is not None and progress_on > 0.9,
+        progress_on,
     )
 
     run_on_ui(panel._on_toggle_ai)
     check("повторное нажатие выключает", not panel.ai_enabled())
     check("наружу сказано о выключении", toggles == [True, False], repr(toggles))
-    time.sleep(0.3)
+    progress_off = wait_progress(button, high=False)
     check(
         "надпись говорит про выключенное",
         button is not None and "выкл" in button.text,
@@ -252,8 +291,8 @@ def test_status_panel() -> None:
     )
     check(
         "ползунок ушёл в выключенное",
-        button is not None and button.progress < 0.1,
-        button.progress if button else "",
+        button is not None and progress_off < 0.1,
+        progress_off,
     )
 
     run_on_ui(panel._on_toggle_ai)
@@ -463,8 +502,24 @@ def press(panel: StatusPanel, name: str, canvas) -> None:
     и зовёт свой обработчик. Здесь событие такое же, поэтому проверяется
     настоящий путь нажатия, а не вызов обработчика в обход.
     """
-    box = panel._hit_stop if name == "stop" else panel._hit_abort
+    box = {
+        "stop": panel._hit_stop,
+        "abort": panel._hit_abort,
+        "auto": panel._hit_auto,
+    }[name]
     panel._on_mouse_down(_click(box, canvas))
+
+
+def wait_progress(button, high: bool, timeout: float = 2.0) -> float:
+    """Дождаться конца плавного переключения ползунка и вернуть его долю."""
+    deadline = time.monotonic() + timeout
+    progress = 0.0
+    while time.monotonic() < deadline:
+        progress = float(getattr(button, "progress", 0.0))
+        if (progress > 0.9) if high else (progress < 0.1):
+            return progress
+        time.sleep(0.05)
+    return progress
 
 
 def _click(box: tuple[int, int, int, int] | None, canvas):
@@ -536,5 +591,12 @@ def run_panel_checks_subprocess() -> int:
 
 if __name__ == "__main__":
     if "--panel" in sys.argv:
-        raise SystemExit(run_panel_checks())
+        # Выход мимо уборки Tk: проверки уже всё сказали, а обычный выход
+        # падает на «async handler deleted by the wrong thread» и теряет код.
+        import os  # noqa: PLC0415
+
+        code = run_panel_checks()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
     raise SystemExit(main())

@@ -65,16 +65,38 @@ def _replace(m: re.Match) -> str:
     return " "
 
 
+def _clean_line(text: str, pat: re.Pattern) -> str:
+    """Убрать слова-паразиты в одной строке, не трогая разбивку.
+
+    Всё это делается построчно: раньше готовый текст проходил общей чистой,
+    и `\\s+` схлопывало переводы строк в пробел — разбивка по паузам
+    пропадала ещё до вставки. Строка — единица разбивки, её и чистим.
+    """
+    out = pat.sub(_replace, text)
+    out = re.sub(r"\s*,\s*,", ",", out)
+    out = re.sub(r"[^\S\n]+", " ", out)
+    out = re.sub(r"[^\S\n]+([,.!?;:])", r"\1", out)
+    out = re.sub(r"([,;:])\s*(?=[,.!?;:])", "", out)
+    out = re.sub(r"^[\s,;:–—-]+", "", out)
+    out = re.sub(r"(^|[.!?]\s+)([а-яёa-z])", lambda m: m.group(1) + m.group(2).upper(), out)
+    return out.strip()
+
+
 def remove_fillers(text: str, words: list[str] | None = None) -> str:
+    """Убрать из распознанного слова-паразиты.
+
+    Переводы строк остаются: по ним уже стоит разбивка на строки и абзацы
+    (`pauses`), и текст с паузами доезжает до поля как есть. Пустая строка
+    между абзацами сохраняется, а строки, где были одни «э-э», склеиваются.
+    """
     pat = _pattern(words if words is not None else load_fillers())
     if not text or pat is None:
         return text
-    out = pat.sub(_replace, text)
-    out = re.sub(r"\s*,\s*,", ",", out)
-    out = re.sub(r"\s+", " ", out)
-    out = re.sub(r"\s+([,.!?;:])", r"\1", out)
-    out = re.sub(r"([,;:])\s*(?=[,.!?;:])", "", out)
-    out = re.sub(r"^[\s,;:–—-]+", "", out)
-    out = out.strip()
-    out = re.sub(r"(^|[.!?]\s+)([а-яёa-z])", lambda m: m.group(1) + m.group(2).upper(), out)
-    return out
+    lines = [_clean_line(line, pat) for line in text.replace("\r\n", "\n").split("\n")]
+    # Строка, где были только паразиты, стала пустой: она не должна ни
+    # съедать абзац, ни добавлять новый. Пустые строки между абзацами
+    # остаются, лишние — схлопываются.
+    out = "\n".join(lines)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out.strip()
+

@@ -23,6 +23,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from dictation import ai, config  # noqa: E402
 
 FAILURES: list[str] = []
+# Панели, которые нельзя отпускать до выхода: их уборка рушит процесс.
+_KEEP: list[object] = []
 
 
 def check(name: str, condition: bool, detail: str = "") -> None:
@@ -179,7 +181,7 @@ def test_panel_click_is_saved() -> None:
         check("кнопка включила", panel.ai_enabled())
         check("наружу сказано о включении", saved == [True], repr(saved))
         check("в настройках включено", config.load_config()["ai_enabled"] is True)
-        panel.stop()
+        panel.stop_safely()
 
         again = StatusPanel(ai_enabled=config.load_config()["ai_enabled"])
         check("после перезапуска обработка включена", again.ai_enabled())
@@ -191,7 +193,11 @@ def test_panel_click_is_saved() -> None:
                 break
             time.sleep(0.05)
         check("кнопка выключила", not again.ai_enabled())
-        again.stop()
+        again.stop_safely()
+        # Панели держим живыми до конца прогона: их уборка при выходе попадает
+        # в чужой поток, Tcl рушит процесс, и код возврата теряется. Выход в
+        # конце файла — мимо уборки.
+        _KEEP.extend((panel, again))
     finally:
         config.CONFIG_PATH = original_path
         config.LOCAL_CONFIG_PATH = original_local
@@ -223,11 +229,35 @@ def test_tray_menu() -> None:
     texts = [str(item.text) for item in menu.items]
     print(f"       пункты: {texts}")
     check("пункт обработки есть", "Обработка через ИИ" in texts)
-    check("пункт промпта есть", "Промпт обработки…" in texts)
+    # Промпт из меню первого уровня убран: окно открывается с панели — Esc,
+    # пока панель на экране. Долгое нажатие на ползунок «Обработка ИИ» из
+    # кода не убрано, но самого ползунка на панели сейчас нет.
+    check("пункта промпта в меню нет", "Промпт обработки…" not in texts)
     check("прочие пункты не потеряны", "Перезагрузить" in texts and "Выход" in texts)
 
     ai_item = next(item for item in menu.items if str(item.text) == "Обработка через ИИ")
-    check("пункт с галочкой", ai_item.checked is not None)
+    check("у обработки подменю, а не галочка", isinstance(ai_item.submenu, pystray.Menu))
+    ai_labels = [str(i.text) for i in ai_item.submenu.items]
+    # В подменю два переключателя и вход в окно промпта: с панели вход пропал
+    # вместе с ползунком «Обработка ИИ», а на первом уровне пункт просили не
+    # показывать. Переключатели отделены от входа разделителем.
+    switches = [i for i in ai_item.submenu.items if str(i.text) in ("Включена", "Выключена")]
+    print(f"       обработка: {ai_labels}")
+    check(
+        "в подменю два переключателя и вход в промпт",
+        ai_labels[:2] == ["Включена", "Выключена"] and "Промпт обработки…" in ai_labels,
+        ai_labels,
+    )
+    check(
+        "переключатели не галочки, а радиокнопки",
+        len(switches) == 2 and all(getattr(i, "radio", False) for i in switches),
+    )
+    checked = [i for i in switches if i.checked]
+    check(
+        "отмечено «Включена», когда обработка включена",
+        [str(i.text) for i in checked] == ["Включена"],
+        [str(i.text) for i in checked],
+    )
 
     check("объект pystray.Menu собран", isinstance(menu, pystray.Menu))
 
@@ -369,6 +399,13 @@ def test_default_prompt_content() -> None:
     lowered = DEFAULT_PROMPT.lower()
     for word in ["смысл", "знаки препинания", "заглавные буквы", "абзацы", "списком"]:
         check(f"в промпте есть «{word}»", word in lowered)
+    # Абзацы диктуются по паузам и приходят в модель отдельными кусками:
+    # промпт просит не перескакивать между ними.
+    check(
+        "промпт просит обрабатывать абзац отдельно",
+        "каждый присланный кусок" in lowered,
+        DEFAULT_PROMPT[:80],
+    )
     for word in ["не выдумывай", "переписывать", "добавлять"]:
         check(f"в промпте есть запрет «{word}»", word in lowered)
     check(
@@ -412,6 +449,63 @@ def test_default_prompt_content() -> None:
     )
 
 
+def test_recognition_choice() -> None:
+    """Выбор распознавания: пункта в меню нет, модель одна — GigaAM.
+
+    Диктовка только отложенная: сначала запись, потом текст. Потоковые
+    модели и Whisper сняты, поэтому в меню нет ни выбора модели, ни слова
+    «по ходу речи». Старое значение в файле настроек становится GigaAM.
+    """
+    print("выбор распознавания:")
+    from dictation.tray import TrayApp
+
+    tmp = tempfile.TemporaryDirectory()
+    original_path = config.CONFIG_PATH
+    original_local = config.LOCAL_CONFIG_PATH
+    try:
+        config.CONFIG_PATH = Path(tmp.name) / "config.json"
+        config.LOCAL_CONFIG_PATH = Path(tmp.name) / "config.local.json"
+        fresh = config.load_config()
+        check("по умолчанию GigaAM", fresh["recognition"] == "gigaam", fresh["recognition"])
+
+        app = TrayApp(project_root=Path(tmp.name), status_text="x", on_exit=lambda: None)
+        menu = app._build_menu()
+        labels = [str(i.text) for i in menu.items]
+        print(f"       пункты меню: {labels}")
+        check("подменю «Распознавание» в меню нет", "Распознавание" not in labels, labels)
+        check(
+            "потоковых моделей в меню нет",
+            not any(
+                mark in label
+                for label in labels
+                for mark in ("T-one", "Zipformer", "Whisper", "по ходу речи")
+            ),
+            labels,
+        )
+
+        # Старое значение в файле не отнимает рабочую диктовку и не ломает
+        # приложение: что бы ни было записано, распознаём GigaAM.
+        def _normalized(value: str) -> str:
+            return config._clamp({"recognition": value})["recognition"]
+
+        check(
+            "чужое значение в файле становится GigaAM",
+            _normalized("нет такой модели") == "gigaam",
+        )
+        check(
+            "старое значение Whisper в файле становится GigaAM",
+            _normalized("whisper-large-v3-turbo") == "gigaam",
+        )
+        check(
+            "старое значение потоковой в файле становится GigaAM",
+            _normalized("zipformer-small") == "gigaam",
+        )
+    finally:
+        config.CONFIG_PATH = original_path
+        config.LOCAL_CONFIG_PATH = original_local
+        tmp.cleanup()
+
+
 def main() -> int:
     test_config_roundtrip()
     test_decision_matrix()
@@ -419,6 +513,7 @@ def main() -> int:
     test_default_prompt_content()
     test_tray_menu()
     test_microphone_choice()
+    test_recognition_choice()
     test_panel_style_settings()
     print()
     if FAILURES:
@@ -431,4 +526,12 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Проверки поднимают панель Tk, а обычный выход потом падает на «async
+    # handler deleted by the wrong thread» и теряет код возврата. Всё, что
+    # проверка хотела сказать, к этому времени уже сказано.
+    import os  # noqa: PLC0415
+
+    code = main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
