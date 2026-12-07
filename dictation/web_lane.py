@@ -26,7 +26,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-UI_DIR = Path(__file__).resolve().parent.parent / "ui"
+from dictation.app_paths import app_root
+
+UI_DIR = app_root() / "ui"
 PAGES = {"panel": "panel.html", "editor": "editor.html"}
 
 

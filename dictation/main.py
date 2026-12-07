@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from dictation import ai, autostart, config
+from dictation import ai, app_paths, autostart, config
 from dictation.hotkey import HotkeyListener, format_hotkey_label
 from dictation.single_instance import wait_single_instance
 from dictation.remote_trigger import UdpToggleServer
@@ -156,13 +156,109 @@ def _install_crash_logging(project_root: Path) -> None:
     threading.excepthook = _thread_hook
 
 
+def _ensure_std_streams(project_root: Path) -> None:
+    """Дать оконной сборке куда писать: консоли у неё нет.
+
+    PyInstaller в оконном режиме оставляет `sys.stdout` и `sys.stderr`
+    пустыми. Первый же `print` в этом состоянии — исключение, и приложение
+    умирает, не начав работать. Вывод уходит в тот же файл, что и у запуска
+    из исходников: `dictation-stderr.log` рядом с exe.
+    """
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        stream = (project_root / "dictation-stderr.log").open(
+            "a", encoding="utf-8", buffering=1
+        )
+    except OSError:
+        stream = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+
+def _transcribe_files(paths: list[Path], project_root: Path) -> int:
+    """Распознать готовые WAV без микрофона и трея (проверка сборки).
+
+    Нужно, чтобы собранный exe можно было проверить на настоящих записях:
+    движок и модели те же, что в диктовке, но запуск не занимает микрофон и
+    не мешает работающему приложению. Результат — строки в `dictation.log`
+    рядом с exe.
+    """
+    from dictation import recording_store
+
+    cfg = config.load_config()
+    log_line(project_root, "проверка сборки: распознавание готовых записей")
+    try:
+        from dictation.recorder import input_devices
+
+        devices = input_devices()
+        names = ", ".join(str(item.get("name", item)) for item in devices[:3])
+        log_line(
+            project_root,
+            f"аудиовход: устройств {len(devices)}" + (f": {names}" if names else " — ни одного"),
+        )
+    except Exception as exc:  # noqa: BLE001 — проверка звука не должна мешать распознаванию
+        log_line(project_root, f"аудиовход недоступен: {type(exc).__name__}: {exc}")
+
+    transcriber = Transcriber(
+        cpu_threads=cfg["cpu_threads"],
+        remove_fillers_enabled=cfg.get("remove_fillers", True),
+        pause_newline_s=float(cfg.get("pause_newline_s", 2.0)),
+        pause_paragraph_s=float(cfg.get("pause_paragraph_s", 6.0)),
+    )
+    if transcriber.available:
+        log_line(project_root, f"движок распознавания: {transcriber.runtime_label()}")
+    else:
+        log_line(project_root, f"движок распознавания НЕ загружен: {transcriber.load_error}")
+
+    failed = 0
+    for raw_path in paths:
+        path = Path(raw_path)
+        audio = recording_store.load(path)
+        if audio is None:
+            log_line(project_root, f"не прочитать запись: {path}")
+            failed += 1
+            continue
+        log_line(project_root, f"распознаю {path.name} ({len(audio) / SAMPLE_RATE:.1f} с)")
+        try:
+            text = transcriber.transcribe(audio)
+        except EngineError as exc:
+            log_line(project_root, f"движок отказал на {path.name}: {exc}")
+            failed += 1
+            continue
+        log_line(project_root, f"распознано {path.name}: {text}")
+        print(f"--- {path.name} ---\n{text}")
+    return 1 if failed or not transcriber.available else 0
+
+
 def main() -> None:
+    # До разбора аргументов: `argparse` пишет ошибки в stderr, а у оконной
+    # сборки его нет.
+    _ensure_std_streams(app_paths.app_root())
+
     parser = argparse.ArgumentParser(description="Голосовой ввод (диктовка)")
     parser.add_argument("--config", type=Path, default=None, help="Путь к config.json")
     parser.add_argument(
         "--tray",
         action="store_true",
         help="Иконка в системном трее (без окна консоли)",
+    )
+    parser.add_argument(
+        "--parent-pid",
+        type=int,
+        default=None,
+        help="Сначала дождаться выхода этого процесса (перезапуск из сборки)",
+    )
+    parser.add_argument(
+        "--transcribe",
+        type=Path,
+        nargs="+",
+        action="extend",
+        default=None,
+        metavar="WAV",
+        help="Распознать готовые WAV и выйти (диагностика сборки)",
     )
     args = parser.parse_args()
     if args.config is not None:
@@ -172,6 +268,17 @@ def main() -> None:
     # не оставит в журнале ни строки (см. _install_crash_logging).
     _install_crash_logging(config.CONFIG_PATH.parent)
 
+    if args.transcribe:
+        # Ни трея, ни горячей клавиши, ни запрета на второй экземпляр: проверка
+        # не должна мешать работающей диктовке.
+        sys.exit(_transcribe_files(args.transcribe, config.CONFIG_PATH.parent))
+
+    if args.parent_pid is not None:
+        # Перезапуск из сборки: прежний экземпляр ещё держит запрет.
+        from launch_helper import wait_for_process_exit
+
+        wait_for_process_exit(args.parent_pid)
+
     if not wait_single_instance():
         # Второй экземпляр молча выходит — а снаружи это выглядит как
         # «приложение не отвечает». Пишем причину в журнал.
@@ -180,7 +287,10 @@ def main() -> None:
 
     cfg = config.load_config()
     project_root = config.CONFIG_PATH.parent
-    use_tray = args.tray
+    # В сборке окна консоли нет, и единственное лицо приложения — значок в
+    # трее. Двойной щелчок по exe Launch без аргументов обязан поднять трей,
+    # иначе программа молча живёт без единого видимого признака.
+    use_tray = args.tray or app_paths.is_frozen()
     busy = threading.Event()
     log_line(project_root, "запуск приложения")
 

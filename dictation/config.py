@@ -4,7 +4,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.json"
+from dictation.app_paths import app_root
+
+# В сборке PyInstaller это папка рядом с exe, а не папка исходников: см.
+# `dictation.app_paths`.
+CONFIG_PATH = app_root() / "config.json"
 # Ключ к сервису обработки держим отдельно и не отправляем в git: `config.json`
 # лежит в репозитории, а ключ — это доступ к деньгам. Файл необязательный.
 LOCAL_CONFIG_PATH = CONFIG_PATH.with_name("config.local.json")

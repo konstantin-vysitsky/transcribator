@@ -55,6 +55,28 @@ def venv_python(root: Path | None = None) -> Path:
     return Path(sys.executable).resolve()
 
 
+def wait_for_process_exit(pid: int, timeout_s: float = 20.0) -> bool:
+    """Дождаться выхода процесса — при перезапуске приложения.
+
+    Новая копия рождается раньше, чем старая отпустит запрет на второй
+    экземпляр. Без ожидания она видит запрет и молча сдаётся. В сборке это
+    единственный путь перезапуска: `spawn_tray.py` рядом с exe нет.
+    """
+    if sys.platform != "win32":
+        return True
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel32.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE
+    if not handle:
+        return True
+    try:
+        return kernel32.WaitForSingleObject(ctypes.c_void_p(handle), int(timeout_s * 1000)) == 0
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
 def crash_log_path(root: Path | None = None) -> Path:
     """Куда писать поток вывода приложения, запущенного без консоли.
 

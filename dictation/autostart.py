@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from dictation.app_paths import is_frozen
+
 STARTUP_DIR = (
     Path(os.environ["APPDATA"])
     / "Microsoft"
@@ -53,6 +55,11 @@ def is_autostart_enabled() -> bool:
 
 
 def _register_scheduled_task(project_root: Path) -> bool:
+    # В сборке рядом с exe нет `autostart-launch.vbs`, а регистрация задачи
+    # планировщика требует прав администратора. Там хватает ярлыка в
+    # «Автозагрузке»: он запускает exe без Python.
+    if is_frozen():
+        return False
     vbs = (project_root / "autostart-launch.vbs").resolve()
     if not vbs.is_file():
         return False
@@ -86,26 +93,43 @@ def _register_scheduled_task(project_root: Path) -> bool:
     return result.returncode == 0
 
 
+def _startup_target(project_root: Path) -> tuple[str, str, str]:
+    """Что запускать при входе в систему: (файл, аргументы, рабочая папка).
+
+    Из исходников — `wscript.exe` и `autostart-launch.vbs`, который поднимает
+    `.venv` без консоли. В сборке — сам exe: он уже оконный и запускается
+    сразу в трей, без Python и скриптов рядом.
+    """
+    root = project_root.resolve()
+    if is_frozen():
+        exe = Path(sys.executable).resolve()
+        return str(exe), "--tray", str(exe.parent)
+    vbs = (root / "autostart-launch.vbs").resolve()
+    return "wscript.exe", f'"{vbs}"', str(root)
+
+
 def _create_startup_shortcut(project_root: Path) -> None:
     root = project_root.resolve()
-    vbs = (root / "autostart-launch.vbs").resolve()
-    if not vbs.is_file():
-        raise FileNotFoundError(f"Не найден скрипт автозапуска: {vbs}")
+    executable, arguments, workdir = _startup_target(root)
+
+    if not is_frozen() and not (root / "autostart-launch.vbs").is_file():
+        raise FileNotFoundError(f"Не найден скрипт автозапуска: {root / 'autostart-launch.vbs'}")
 
     STARTUP_DIR.mkdir(parents=True, exist_ok=True)
     if LEGACY_AUTOSTART_VBS.is_file():
         LEGACY_AUTOSTART_VBS.unlink()
 
     link = _ps_quote(str(AUTOSTART_LINK))
-    target = _ps_quote(str(vbs))
-    workdir = _ps_quote(str(root))
+    target = _ps_quote(executable)
+    target_args = _ps_quote(arguments)
+    workdir_q = _ps_quote(workdir)
     ps = (
         "$s = (New-Object -ComObject WScript.Shell).CreateShortcut('"
         f"{link}"
         "'); "
-        "$s.TargetPath = 'wscript.exe'; "
-        f"$s.Arguments = '\"\"{target}\"\"'; "
-        f"$s.WorkingDirectory = '{workdir}'; "
+        f"$s.TargetPath = '{target}'; "
+        f"$s.Arguments = '{target_args}'; "
+        f"$s.WorkingDirectory = '{workdir_q}'; "
         "$s.WindowStyle = 7; "
         "$s.Description = 'Голосовая диктовка'; "
         "$s.Save()"
@@ -134,6 +158,11 @@ def _create_startup_shortcut(project_root: Path) -> None:
 
 def enable_autostart(project_root: Path) -> None:
     root = project_root.resolve()
+    if is_frozen():
+        # В сборке запускается сам exe, интерпретатор искать нечего.
+        _create_startup_shortcut(root)
+        return
+
     pythonw = (root / ".venv" / "Scripts" / "pythonw.exe").resolve()
     if not pythonw.is_file():
         raise FileNotFoundError(f"Не найден интерпретатор: {pythonw}")

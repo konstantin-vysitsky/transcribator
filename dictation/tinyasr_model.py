@@ -25,7 +25,9 @@ from pathlib import Path
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parent.parent
+from dictation.app_paths import app_root
+
+ROOT = app_root()
 MODEL_ROOT = ROOT / "models" / "tinyasr"
 
 DLL_NAME = "tinyasr.dll"

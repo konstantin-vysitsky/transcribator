@@ -1,20 +1,36 @@
 from __future__ import annotations
 
+import os
 import socket
 import threading
 from collections.abc import Callable
 
 DEFAULT_PORT = 38721
+# Порт для проверок: рядом с диктовкой человека поднимают свою копию, и
+# команда «toggle» должна попадать в неё, а не в живую.
+PORT_ENV = "TRANSCRIBATOR_TOGGLE_PORT"
+
+
+def default_port() -> int:
+    """Порт из переменной окружения либо обычный."""
+    raw = os.environ.get(PORT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_PORT
+    try:
+        port = int(raw)
+    except ValueError:
+        return DEFAULT_PORT
+    return port if 1 <= port <= 65535 else DEFAULT_PORT
 
 
 class UdpToggleServer:
     def __init__(
         self,
         on_toggle: Callable[[], None],
-        port: int = DEFAULT_PORT,
+        port: int | None = None,
     ) -> None:
         self._on_toggle = on_toggle
-        self._port = port
+        self._port = default_port() if port is None else port
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._socket: socket.socket | None = None

@@ -6,11 +6,21 @@ import tempfile
 import time
 from pathlib import Path
 
-_MUTEX_NAME = "DictationAppSingleInstance"
+_MUTEX_BASE = "DictationAppSingleInstance"
+# Хвост к имени запрета и файлу pid: нужен проверкам, которым надо поднять
+# свою копию рядом с работающей диктовкой человека. Пусто — обычный запуск.
+_INSTANCE_SUFFIX_ENV = "TRANSCRIBATOR_INSTANCE_SUFFIX"
+_SUFFIX = os.environ.get(_INSTANCE_SUFFIX_ENV, "").strip()
+_MUTEX_NAME = _MUTEX_BASE + (f"-{_SUFFIX}" if _SUFFIX else "")
 # Файл, в котором держатель запрета пишет свой pid. Нужен, чтобы отличить
 # «приложение уже работает» от «старая копия ещё выходит».
-LOCK_PATH = Path(tempfile.gettempdir()) / "dictation_instance.pid"
+LOCK_PATH = (
+    Path(tempfile.gettempdir())
+    / (f"dictation_instance_{_SUFFIX}.pid" if _SUFFIX else "dictation_instance.pid")
+)
 _ERROR_ALREADY_EXISTS = 183
+# Имена файла сборки: по ним узнаём живой экземпляр после упаковки.
+_OWN_EXE_NAMES = {"транскрибатор.exe", "transcribator.exe"}
 
 
 def wait_single_instance(timeout_s: float = 15.0) -> bool:
@@ -41,17 +51,63 @@ def _holder_is_dictation() -> bool:
     """Держит ли запрет именно приложение, а не просто чужой живой pid.
 
     Файл с pid переживает аварийное падение владельца, а сам pid после
-    перезагрузки может достаться другой программе. Проверяем командную строку
-    процесса: если это не `dictation.main`, запрет считаем брошенным и не ждём.
+    перезагрузки может достаться другой программе. Смотрим, что за процесс
+    держит запрет: имя его файла и командную строку. Если это не
+    `dictation.main` и не наша сборка, запрет считаем брошенным и не ждём.
+
+    Имя файла берётся через Win32 (Unicode, без консольных кодировок): путь к
+    `Транскрибатор.exe` с русскими буквами иначе приходит искажённым, и живая
+    сборка принималась за брошенный запрет — вторая копия молча ждала
+    15 секунд и выходила.
     """
     holder = _read_lock_pid()
     if holder is None or not _is_alive(holder):
         return False
+    image = _process_image_path(holder)
+    if image is not None:
+        name = Path(image).name.lower()
+        if name in _OWN_EXE_NAMES:
+            return True
+        if getattr(sys, "frozen", False) and name == Path(sys.executable).name.lower():
+            return True
     command = _process_command_line(holder)
     if command is None:
         # Командную строку не узнать (нет прав) — верим файлу.
         return True
-    return "dictation" in command.lower()
+    # У запуска из исходников в командной строке стоит `-m dictation.main`.
+    # Это латиница, она переживает любую кодировку консоли.
+    return "dictation.main" in command.lower()
+
+
+def _process_image_path(pid: int) -> str | None:
+    """Путь к exe процесса-держателя. None — не узнать."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        try:
+            size = wintypes.DWORD(1024)
+            buffer = ctypes.create_unicode_buffer(size.value)
+            if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+                return None
+            return buffer.value or None
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001 — без имени процесса решает командная строка
+        return None
 
 
 def _process_command_line(pid: int) -> str | None:

@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import io
 from functools import lru_cache
-from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-_ASSET = Path(__file__).resolve().parent.parent / "assets" / "tray-mic.svg"
+from dictation.app_paths import resource
+
+_ASSET = resource("assets", "tray-mic.svg")
 # Цвет значка на панели задач. Другой цвет — другой файл или правка здесь.
 _BLUE = "#4285F4"
 
