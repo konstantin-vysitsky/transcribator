@@ -30,6 +30,11 @@ class EngineError(RuntimeError):
     """Движок распознавания недоступен или упал. Причина — в тексте."""
 
 
+def _keep_text_as_is(text: str) -> str:
+    """Заглушка вместо удаления слов-паразитов: отдаёт текст как распознал движок."""
+    return text
+
+
 def _log(message: str) -> None:
     """Строка о движке в журнал приложения (`dictation.log`).
 
@@ -142,7 +147,11 @@ class Transcriber:
     def _postprocess(self, text: str) -> str:
         text = text.strip()
         if self._remove_fillers and text:
-            text = remove_fillers(text, self._fillers)
+            # Временно отключено 2026-12-07 по просьбе человека: смотрим, как справляется
+            # сам движок. Включать отсюда: вернуть вызов remove_fillers, настройка
+            # remove_fillers не трогается.
+            # text = remove_fillers(text, self._fillers)
+            text = _keep_text_as_is(text)
         return text
 
     def transcribe(
