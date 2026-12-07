@@ -69,3 +69,6 @@ tests/ui_smoke.py
 tests/ui_windows.py
 .ui-probe-cache/
 .ui-cache-probe/
+# Замер движков: таблица лежит в docs/tinyasr-замер.md, а машинный JSON
+# пересобирается архивным скриптом при надобности.
+docs/tinyasr-замер.json

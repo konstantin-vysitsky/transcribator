@@ -28,7 +28,6 @@ from dictation.transcriber import Transcriber  # noqa: E402
 def main() -> int:
     parser = argparse.ArgumentParser(description="Расшифровать сохранённую запись")
     parser.add_argument("path", nargs="?", default=None, help="Файл .wav из папки «записи»")
-    parser.add_argument("--model", default="v3_e2e_rnnt")
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument(
         "--no-fillers",
@@ -69,13 +68,16 @@ def main() -> int:
 
     duration = len(audio) / SAMPLE_RATE
     print(f"Длительность: {duration:.1f} с")
-    print(f"Загружаю модель ({args.model})…")
+    print("Загружаю движок tinyasr…")
 
     transcriber = Transcriber(
-        model=args.model,
         cpu_threads=args.threads,
         remove_fillers_enabled=not args.no_fillers,
     )
+    if not transcriber.available:
+        print(f"Движок не загрузился: {transcriber.load_error}")
+        print("Проверьте папку models/tinyasr: dll, модель, VAD.")
+        return 1
 
     def on_chunk(done: int, total: int) -> None:
         print(f"  часть {done} из {total}")

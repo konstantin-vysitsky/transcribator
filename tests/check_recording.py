@@ -184,39 +184,30 @@ def test_failed_stream_does_not_jam() -> None:
     переставала работать»: поток звука не поднялся, а флаг записи остался
     поднятым. Снаружи каждое следующее нажатие упиралось в «уже пишу» и
     молчало, и спасал только перезапуск.
+
+    Подменяется само открытие входа (`_start_recording_lock`): прежняя версия
+    проверки подсовывала объект потока, но запись давно открывает вход своим
+    путём и подменённый объект не видит — проверка падала на исправном коде.
     """
     print("сбой открытия микрофона:")
-
-    class DeadStream:
-        active = False
-
-        def __init__(self) -> None:
-            self.closed = False
-
-        def start(self) -> None:
-            raise RuntimeError("PortAudio: device unavailable")
-
-        def stop(self) -> None:
-            pass
-
-        def close(self) -> None:
-            self.closed = True
-
     recorder = Recorder(min_duration_s=0.0, preroll=False)
-    dead = DeadStream()
-    recorder._stream = dead
+    original = recorder._start_recording_lock
 
+    def broken_open() -> None:
+        raise RuntimeError("PortAudio: device unavailable")
+
+    recorder._start_recording_lock = broken_open  # type: ignore[method-assign]
     raised = False
     try:
         recorder.start()
     except RuntimeError:
         raised = True
-    check("сбой потока доходит наружу", raised)
+    check("сбой открытия доходит наружу", raised)
     check("запись не осталась включённой", recorder.is_recording() is False)
-    check("испорченный поток выброшен", recorder._stream is None)
-    check("испорченный поток закрыт", dead.closed)
+    check("готовый вход выброшен", recorder._opened_index is None)
 
     # Главное: следующее нажатие снова пытается записать, а не молчит.
+    recorder._start_recording_lock = original  # type: ignore[method-assign]
     check("следующая запись начинается", recorder.start() is True)
     check("слушатель видит идущую запись", recorder.is_recording() is True)
     recorder._recording = False

@@ -27,7 +27,7 @@ from dictation.timing import (
     estimate_transcribe_seconds,
     record_speed_sample,
 )
-from dictation.transcriber import Transcriber
+from dictation.transcriber import EngineError, Transcriber
 
 LOG_NAME = "dictation.log"
 
@@ -275,9 +275,10 @@ def main() -> None:
     print("Загрузка модели распознавания речи...")
     print(f"Потоки CPU в настройках: {cfg['cpu_threads']} (применяются при запуске)")
     log_line(project_root, "загрузка модели распознавания речи")
-    # Распознавание одно и отложенное: сначала запись, потом текст.
+    # Распознавание одно и отложенное: сначала запись, потом текст. Движок
+    # один — tinyasr. Если его нет, приложение не падает: запись в WAV
+    # продолжает работать, а причина ложится в журнал и в трей.
     transcriber = Transcriber(
-        model=cfg["model"],
         cpu_threads=cfg["cpu_threads"],
         remove_fillers_enabled=cfg.get("remove_fillers", True),
         pause_newline_s=float(cfg.get("pause_newline_s", 2.0)),
@@ -286,8 +287,16 @@ def main() -> None:
     runtime_label = transcriber.runtime_label()
     print(f"Модель загружена ({runtime_label})")
     log_line(project_root, f"модель загружена: {runtime_label}")
+    log_line(
+        project_root,
+        f"движок распознавания: {runtime_label}"
+        if transcriber.available
+        else f"движок распознавания НЕ загружен: {transcriber.load_error}",
+    )
     if tray_app is not None:
         tray_app.set_runtime_info(runtime_label)
+        if not transcriber.available:
+            tray_app.notify_engine_failed(transcriber.load_error or "движок не загружен")
     if use_tray:
         # Громкость видна на панели только во время записи.
         recorder.on_level = tray_app.set_microphone_level if tray_app is not None else None
@@ -488,7 +497,34 @@ def main() -> None:
                         "проверить, воткнут ли он и не выбран ли молчащий вход"
                     ),
                 )
-            text = transcriber.transcribe(audio, on_progress=on_chunk)
+            if not transcriber.available:
+                # Движка нет с самого старта: запись уже на диске, текст
+                # взять неоткуда. Говорим причину прямо, а не «пустой текст»:
+                # иначе её будут искать в микрофоне.
+                reason = transcriber.load_error or "движок tinyasr не загружен"
+                message = (
+                    f"распознавание недоступно: {reason}; "
+                    f"запись сохранена: {saved_path.name if saved_path else 'файл не сохранён'}"
+                )
+                print(message)
+                log_line(project_root, message)
+                if tray_app is not None:
+                    tray_app.notify_engine_failed(reason)
+                return
+            try:
+                text = transcriber.transcribe(audio, on_progress=on_chunk)
+            except EngineError as exc:
+                # Движок упал на этой записи. Запись остаётся в WAV, в трее —
+                # причина: диктовка не должна теряться молча.
+                message = (
+                    f"движок tinyasr упал на записи: {exc}; "
+                    f"запись сохранена: {saved_path.name if saved_path else 'файл не сохранён'}"
+                )
+                print(message)
+                log_line(project_root, message)
+                if tray_app is not None:
+                    tray_app.notify_engine_failed(str(exc))
+                return
             if transcribe_cancel.is_set():
                 return
 
