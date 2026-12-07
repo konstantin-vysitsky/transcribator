@@ -28,6 +28,10 @@ def _tail(n: int = 8) -> list[str]:
 
 
 def main() -> int:
+    from _live_records import require_records_dir, wav_names
+
+    records = require_records_dir()
+    before_files = wav_names(records)
     before = len(LOG.read_bytes().decode("utf-8", errors="replace").splitlines())
 
     kb = Controller()
@@ -50,10 +54,16 @@ def main() -> int:
     for line in new:
         print(line)
 
+    fresh = wav_names(records) - before_files
+    print(f"новых записей во временной папке: {len(fresh)}")
+
     if not started and not any("запись начата" in line for line in new):
         print("ПРОВАЛ: F7 не запустил запись")
         return 1
-    print("ОК: F7 доходит до приложения, запись стартует")
+    if not fresh:
+        print("ПРОВАЛ: запись не легла во временную папку (проверьте TRANSCRIBATOR_RECORDS_DIR)")
+        return 1
+    print("ОК: F7 доходит до приложения, запись стартует и ложится во временную папку")
     return 0
 
 

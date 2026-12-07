@@ -79,7 +79,7 @@ def test_config_roundtrip() -> None:
             # Старый config.json без полей обработки должен читаться без правок.
             config.LOCAL_CONFIG_PATH.unlink()
             config.CONFIG_PATH.write_text(
-                json.dumps({"hotkey": "f7", "model": "v3_e2e_rnnt"}, ensure_ascii=False),
+                json.dumps({"hotkey": "f7"}, ensure_ascii=False),
                 encoding="utf-8",
             )
             legacy = config.load_config()
@@ -450,13 +450,15 @@ def test_default_prompt_content() -> None:
 
 
 def test_recognition_choice() -> None:
-    """Выбор распознавания: пункта в меню нет, модель одна — GigaAM.
+    """Движок один — tinyasr: ни выбора в меню, ни полей в настройках.
 
     Диктовка только отложенная: сначала запись, потом текст. Потоковые
-    модели и Whisper сняты, поэтому в меню нет ни выбора модели, ни слова
-    «по ходу речи». Старое значение в файле настроек становится GigaAM.
+    модели, Whisper и прежний движок сняты, поэтому в меню нет ни выбора
+    модели, ни слова «по ходу речи», а в настройках нет ни `model`, ни
+    `recognition`, ни `engine`. Старый файл с этими полями читается без
+    ошибки, а при сохранении они уходят.
     """
-    print("выбор распознавания:")
+    print("движок распознавания:")
     from dictation.tray import TrayApp
 
     tmp = tempfile.TemporaryDirectory()
@@ -466,13 +468,22 @@ def test_recognition_choice() -> None:
         config.CONFIG_PATH = Path(tmp.name) / "config.json"
         config.LOCAL_CONFIG_PATH = Path(tmp.name) / "config.local.json"
         fresh = config.load_config()
-        check("по умолчанию GigaAM", fresh["recognition"] == "gigaam", fresh["recognition"])
+        check(
+            "в настройках нет выбора движка",
+            not any(name in fresh for name in ("model", "recognition", "engine")),
+            str(sorted(fresh)),
+        )
 
         app = TrayApp(project_root=Path(tmp.name), status_text="x", on_exit=lambda: None)
         menu = app._build_menu()
         labels = [str(i.text) for i in menu.items]
         print(f"       пункты меню: {labels}")
         check("подменю «Распознавание» в меню нет", "Распознавание" not in labels, labels)
+        check(
+            "пункта движка в меню нет",
+            not any("движок" in label.lower() for label in labels),
+            labels,
+        )
         check(
             "потоковых моделей в меню нет",
             not any(
@@ -483,22 +494,28 @@ def test_recognition_choice() -> None:
             labels,
         )
 
-        # Старое значение в файле не отнимает рабочую диктовку и не ломает
-        # приложение: что бы ни было записано, распознаём GigaAM.
-        def _normalized(value: str) -> str:
-            return config._clamp({"recognition": value})["recognition"]
-
-        check(
-            "чужое значение в файле становится GigaAM",
-            _normalized("нет такой модели") == "gigaam",
+        # Старый файл с полями прежних версий не роняет чтение, а при
+        # сохранении эти поля уходят: движок один.
+        config.CONFIG_PATH.write_text(
+            json.dumps(
+                {"hotkey": "f7", "model": "старое", "recognition": "старое", "engine": "старое"},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
         )
+        legacy = config.load_config()
+        check("старый файл читается", legacy["hotkey"] == "f7", legacy["hotkey"])
         check(
-            "старое значение Whisper в файле становится GigaAM",
-            _normalized("whisper-large-v3-turbo") == "gigaam",
+            "старые поля не попали в настройки",
+            not any(name in legacy for name in ("model", "recognition", "engine")),
+            str(sorted(legacy)),
         )
+        config.save_config(legacy)
+        saved = json.loads(config.CONFIG_PATH.read_text(encoding="utf-8"))
         check(
-            "старое значение потоковой в файле становится GigaAM",
-            _normalized("zipformer-small") == "gigaam",
+            "старые поля убраны из файла",
+            not any(name in saved for name in ("model", "recognition", "engine")),
+            str(sorted(saved)),
         )
     finally:
         config.CONFIG_PATH = original_path

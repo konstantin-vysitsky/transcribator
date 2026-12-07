@@ -31,6 +31,10 @@ def press() -> None:
 
 
 def main() -> int:
+    from _live_records import require_records_dir, wav_names
+
+    records = require_records_dir()
+    before_files = wav_names(records)
     before = len(lines())
     print("F7: начало записи")
     press()
@@ -57,6 +61,12 @@ def main() -> int:
     saved_line = next((l for l in new if "запись сохранена" in l), "")
     if saved_line and " с)" not in saved_line:
         failures.append(f"у сохранённой записи нет длительности: {saved_line!r}")
+    # Ничего не легло в «записи»: новая запись обязана появиться во временной
+    # папке, которую проверке задали переменной окружения.
+    fresh = wav_names(records) - before_files
+    print(f"новых записей во временной папке: {len(fresh)}")
+    if not fresh:
+        failures.append("запись не легла во временную папку")
 
     if failures:
         for f in failures:

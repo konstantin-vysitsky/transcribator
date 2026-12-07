@@ -111,7 +111,7 @@ def resolve_pythonw(root: Path | None = None) -> Path:
     Важно: в pyvenv.cfg строка ``executable`` указывает на базовый Python
     (например ``C:\\Program Files\\Python312\\python.exe``), а не на venv.
     Запуск такого pythonw.exe идёт без моста venv: `python -m` не находит
-    пакеты проекта (gigaam, pystray) и приложение молча падает. Поэтому берём
+    пакеты проекта (tinyasr, pystray) и приложение молча падает. Поэтому берём
     pythonw.exe самого venv. Он же в самом venv ссылается на python.exe venv,
     то есть мост на месте.
     """

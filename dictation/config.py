@@ -12,7 +12,6 @@ LOCAL_CONFIG_PATH = CONFIG_PATH.with_name("config.local.json")
 DEFAULTS: dict[str, Any] = {
     "hotkey": "f7",
     "hotkey_mode": "hold",
-    "model": "v3_e2e_rnnt",
     "remove_fillers": True,
     "cpu_threads": 6,
     "paste_append_space": True,
@@ -35,10 +34,6 @@ DEFAULTS: dict[str, Any] = {
     # его видит система, либо его номер. Имя надёжнее номера: номера
     # меняются, когда микрофон втыкают и вынимают.
     "microphone": "",
-    # Распознавание одно и отложенное: сначала запись, потом текст (после
-    # остановки). Ключ оставлен, чтобы старые файлы настроек не ломались;
-    # любое другое значение превращается в GigaAM.
-    "recognition": "gigaam",
     # Разбивка текста по паузам в речи: сколько секунд молчания рождают
     # новую строку и сколько — новую строку через пустую (новый абзац).
     # Паузы короче первого порога (вдох, «э-э») новых строк не дают. Ноль
@@ -47,9 +42,10 @@ DEFAULTS: dict[str, Any] = {
     "pause_paragraph_s": 6.0,
 }
 
-# Допустимые модели распознавания. Всё остальное из файла превращается в
-# GigaAM: опечатка не должна отнимать у человека рабочую диктовку.
-_RECOGNITION = ("gigaam",)
+# Поля, которые остались в старых файлах настроек от прежних версий. Их не
+# читаем и в файл больше не пишем, но и не падаем, если встретили: опечатка
+# или старый config не должны лишать человека диктовки.
+_OBSOLETE = ("model", "recognition", "engine")
 
 # Поля, которые читаются ещё и из config.local.json и там главнее.
 _LOCAL_OVERRIDES = ("ai_api_key",)
@@ -80,8 +76,6 @@ def _clamp(merged: dict[str, Any]) -> dict[str, Any]:
     # дольше человек между мыслями всё равно не молчит.
     merged["pause_newline_s"] = max(0.0, min(60.0, float(merged.get("pause_newline_s", 2.0))))
     merged["pause_paragraph_s"] = max(0.0, min(120.0, float(merged.get("pause_paragraph_s", 6.0))))
-    recognition = str(merged.get("recognition", "gigaam") or "gigaam").strip().lower()
-    merged["recognition"] = recognition if recognition in _RECOGNITION else "gigaam"
     return merged
 
 
@@ -115,6 +109,10 @@ def load_config() -> dict[str, Any]:
     for field in _LOCAL_OVERRIDES:
         if local.get(field):
             merged[field] = local[field]
+    # Старые ключи из файла просто игнорируем: движок один, и в настройках
+    # им делать нечего. Файл при этом читается без ошибки.
+    for name in _OBSOLETE:
+        merged.pop(name, None)
     return _clamp(merged)
 
 
@@ -126,6 +124,10 @@ def save_config(data: dict[str, Any]) -> None:
     который в git не попадает.
     """
     merged = _clamp(dict(DEFAULTS) | dict(data))
+    # Старые ключи (имя модели, прежний выбор распознавания) не тянем дальше:
+    # движок один, и в новом файле им делать нечего.
+    for name in _OBSOLETE:
+        merged.pop(name, None)
     api_key = str(merged.pop("ai_api_key", "") or "").strip()
     CONFIG_PATH.write_text(
         json.dumps(merged, indent=2, ensure_ascii=False) + "\n",

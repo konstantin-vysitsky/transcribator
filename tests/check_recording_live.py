@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -34,7 +35,17 @@ def check(name: str, condition: bool, detail: str = "") -> None:
 def main() -> int:
     seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 5.0
     root = Path(__file__).resolve().parent.parent
-    store = RecordingStore(root)
+    # Своя временная папка: проверка не должна занимать место в «записях»,
+    # где лежит голос человека и действует предел в 40 файлов.
+    tmp = tempfile.TemporaryDirectory()
+    store = RecordingStore(root, directory=Path(tmp.name) / "записи")
+    try:
+        return run(seconds, store)
+    finally:
+        tmp.cleanup()
+
+
+def run(seconds: float, store: RecordingStore) -> int:
 
     recorder = Recorder(min_duration_s=0.3, preroll=False)
     print(f"Пишу {seconds:g} секунд с микрофона — говорите что-нибудь.")
@@ -79,7 +90,10 @@ def main() -> int:
         check("звук не искажён", diff < 1e-3, f"{diff}")
 
     print(f"       файл: {path}")
-    store.discard(path)
+    # Запись во временной папке: убираем за собой сами (у RecordingStore
+    # удаления нет — после удачного распознавания файл остаётся в папке).
+    path.unlink(missing_ok=True)
+    path.with_suffix(".txt").unlink(missing_ok=True)
     check("после распознавания файл удалён", not path.exists())
 
     print()

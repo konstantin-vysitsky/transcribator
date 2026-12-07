@@ -4,7 +4,10 @@
   .venv\\Scripts\\python.exe tests\\транскрибировать.py              — самую свежую
   .venv\\Scripts\\python.exe tests\\транскрибировать.py <файл.wav>   — конкретную
 
-Текст кладётся рядом с записью, в файл с тем же именем и расширением `.txt`.
+Текст печатается на экран. В папку «записи» скрипт ничего не добавляет:
+этот скрипт — не диктовка, и место в папке занято голосом человека. Нужен
+файл с текстом — укажите `--out` и путь.
+
 Сам WAV не трогается: папка «записи» хранит ещё и примеры своей речи.
 
 Приложение расшифровывает записи само, поэтому этот скрипт нужен для двух
@@ -29,6 +32,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Расшифровать сохранённую запись")
     parser.add_argument("path", nargs="?", default=None, help="Файл .wav из папки «записи»")
     parser.add_argument("--threads", type=int, default=6)
+    parser.add_argument(
+        "--out",
+        default=None,
+        help="Куда записать текст. По умолчанию не пишется, только печать.",
+    )
     parser.add_argument(
         "--no-fillers",
         action="store_true",
@@ -86,12 +94,17 @@ def main() -> int:
     text = transcriber.transcribe(audio, on_progress=on_chunk)
     elapsed = time.time() - started
 
-    out_path = target.with_suffix(".txt")
-    out_path.write_text(text.rstrip() + "\n", encoding="utf-8")
+    out_path = Path(args.out) if args.out else None
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text.rstrip() + "\n", encoding="utf-8")
 
     print()
     print(f"Готово за {elapsed:.1f} с")
-    print(f"Текст: {out_path}")
+    if out_path is not None:
+        print(f"Текст записан: {out_path}")
+    else:
+        print("Текст не сохранён (нужен файл — добавьте --out путь):")
     print()
     print(text)
     return 0

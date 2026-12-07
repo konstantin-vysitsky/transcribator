@@ -1,7 +1,6 @@
 {
   "hotkey": "f7",
   "hotkey_mode": "toggle",
-  "model": "v3_e2e_rnnt",
   "remove_fillers": true,
   "cpu_threads": 6,
   "paste_append_space": true,
@@ -16,7 +15,6 @@
   "panel_style": "black",
   "panel_theme": "dark",
   "microphone": "Микрофон (fifine Microphone)",
-  "recognition": "gigaam",
   "pause_newline_s": 2.0,
   "pause_paragraph_s": 6.0,
   "panel_scale": 0.0

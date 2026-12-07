@@ -5,13 +5,15 @@
 Что проверяется:
 
 - dll и модели на месте, движок грузится и представляется в журнале;
+- если какого-то файла нет — сразу «ПРОВАЛЕНО: нет файла <имя>», без traceback;
+- отсутствие модели проверяется настоящим: файл временно убирается с места
+  (первым сценарием, до всех остальных);
 - известная запись из папки «записи» расшифровывается, текст не пустой и
-  расходится с сохранённой расшифровкой не больше чем наполовину;
+  расходится с сохранённой расшифровкой не больше чем наполовину. Записи
+  только читаются, ничего в папку не пишется;
 - паузы по таймкодам кусков дают новую строку и новый абзац: 2 с — строка,
   6 с — абзац;
-- нет dll — Transcriber это честно сообщает (EngineError, строка в журнале),
-  а не подменяет движок другим и не падает молча;
-- движок упал на живой записи — тоже EngineError с причиной в журнале;
+- движок упал на живой записи — EngineError с причиной в журнале;
 - в трее есть уведомление о неработающем движке;
 - в настройках и меню нет второго движка и переключателя.
 
@@ -148,17 +150,26 @@ def test_known_recording() -> None:
 
 
 def test_without_engine() -> None:
-    """Файлов движка нет — понятная ошибка и строка в журнале, не тишина."""
-    print("движка нет:")
-    original = tinyasr_model.MODEL_ROOT
+    """Модели движка нет на самом деле — понятная ошибка, не тишина.
+
+    Файл модели временно убирается с места: проверяется настоящее отсутствие,
+    а не подмена пути в константе. Приложение в этот момент должно остаться
+    живым, сказать причину в журнал и в трей, а `transcribe` — бросить
+    `EngineError`; запись при этом уже лежит в WAV.
+    """
+    print("движка нет (модель убрана с места):")
+    target = tinyasr_model.model_path()
+    hidden = target.with_name(target.name + ".на-время-проверки")
     original_path = config.CONFIG_PATH
     original_local = config.LOCAL_CONFIG_PATH
     tmp = tempfile.TemporaryDirectory()
+    hidden.unlink(missing_ok=True)
     try:
-        tinyasr_model.MODEL_ROOT = Path(tmp.name)
+        target.rename(hidden)
         tinyasr_model.clear_cache()
         config.CONFIG_PATH = Path(tmp.name) / "config.json"
         config.LOCAL_CONFIG_PATH = Path(tmp.name) / "config.local.json"
+        check("файла модели правда нет", not target.exists())
         transcriber = Transcriber(remove_fillers_enabled=False)
         check("движок помечен недоступным", transcriber.available is False)
         check("причина записана", bool(transcriber.load_error), str(transcriber.load_error))
@@ -173,7 +184,8 @@ def test_without_engine() -> None:
         check("отказ движка в журнале", "движок tinyasr не загружен" in logged, logged[:120])
         check("подсказка про папку с моделями", "models/tinyasr" in logged, logged[:200])
     finally:
-        tinyasr_model.MODEL_ROOT = original
+        if hidden.exists():
+            hidden.rename(target)
         tinyasr_model.clear_cache()
         config.CONFIG_PATH = original_path
         config.LOCAL_CONFIG_PATH = original_local
@@ -256,15 +268,32 @@ def test_no_second_engine() -> None:
     )
 
 
+def preflight() -> bool:
+    """Файлы движка на месте? Нет — «ПРОВАЛЕНО: нет файла <имя>», без traceback."""
+    files = [
+        ("dll", tinyasr_model.dll_path()),
+        ("модель", tinyasr_model.model_path()),
+        ("VAD", tinyasr_model.vad_path()),
+    ]
+    missing = [name for name, path in files if not path.exists()]
+    if missing:
+        for name in missing:
+            print(f"ПРОВАЛЕНО: нет файла {name}")
+        print("Что нужно и откуда взять — README, раздел «Движок распознавания: tinyasr».")
+        return False
+    print("  ок   файлы движка на месте")
+    return True
+
+
 def main() -> int:
     print("tinyasr:")
-    check("dll на месте", tinyasr_model.dll_path().exists(), str(tinyasr_model.dll_path()))
-    check("модель на месте", tinyasr_model.model_path().exists(), str(tinyasr_model.model_path()))
-    check("VAD на месте", tinyasr_model.vad_path().exists(), str(tinyasr_model.vad_path()))
+    if not preflight():
+        return 1
 
+    # Первым — настоящее отсутствие файла: движка нет, а приложение живо.
+    test_without_engine()
     test_pause_rules()
     test_known_recording()
-    test_without_engine()
     test_crash_on_recording()
     test_tray_notification()
     test_no_second_engine()

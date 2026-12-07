@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import os
 import wave
 from pathlib import Path
 
@@ -25,12 +26,32 @@ SAMPLE_RATE = 16000
 # Вытесняются по одной, самые старые — папка не пустеет скачком.
 KEEP_LIMIT = 40
 
+# Куда складывать записи вместо папки «записи» рядом с проектом. Нужно живым
+# проверкам: они пишут в эту папку, и без подмены каждая проверка вытесняла бы
+# голос человека лимитом в 40 записей. Приложение читает переменную при
+# запуске, поэтому живую проверку запускают с ней.
+RECORDS_DIR_ENV = "TRANSCRIBATOR_RECORDS_DIR"
+
+
+def resolve_directory(project_root: Path, directory: Path | None = None) -> Path:
+    """Куда писать записи: явная папка, переменная окружения или «записи».
+
+    Явная папка главнее всего: её передают проверки, которым нужен свой угол.
+    Переменная окружения нужна приложению, поднятому для живой проверки.
+    """
+    if directory is not None:
+        return Path(directory)
+    chosen = os.environ.get(RECORDS_DIR_ENV, "").strip()
+    if chosen:
+        return Path(chosen)
+    return project_root / "записи"
+
 
 class RecordingStore:
     """Папка с записями и их учёт."""
 
-    def __init__(self, project_root: Path) -> None:
-        self._dir = project_root / "записи"
+    def __init__(self, project_root: Path, directory: Path | None = None) -> None:
+        self._dir = resolve_directory(project_root, directory)
 
     @property
     def directory(self) -> Path:

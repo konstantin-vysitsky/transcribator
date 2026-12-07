@@ -1,11 +1,8 @@
-# Что нужно для работы диктовки. Модель GigaAM выгружена в ONNX и лежит в
-# models/onnx: torch для диктовки не нужен.
+# Что нужно для работы диктовки.
 #
-# torch ставится только для разовой выгрузки модели (tools/export_onnx.py) и
-# для готовых пакетов, которым он нужен. Поставить так:
-#   .venv\Scripts\python.exe -m pip install -r requirements-torch.txt
-onnxruntime
-sentencepiece
+# Распознавание — движок tinyasr через уже собранный tinyasr.dll и модели из
+# models/tinyasr (см. README). Отдельных пакетов распознавания не нужно:
+# dll вызывается из Python через ctypes, torch и onnxruntime не ставятся.
 sounddevice
 numpy
 pynput
